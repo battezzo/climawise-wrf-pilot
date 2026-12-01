@@ -1,6 +1,8 @@
 name: Piloto ClimaWise WRF 3 km
 
 on:
+  schedule:
+    - cron: '19 10 * * *'
   workflow_dispatch:
     inputs:
       icon_cycle:
@@ -32,10 +34,12 @@ jobs:
           persist-credentials: false
       - name: Conferir a rodada ICON e o espaço disponível
         run: |
+          cycle="${ICON_CYCLE:-$(date -u +%Y%m%d)06}"
+          echo "ICON_CYCLE=$cycle" >> "$GITHUB_ENV"
           echo "CW_INSTALL_ROOT=$RUNNER_TEMP/climawise-wrf" >> "$GITHUB_ENV"
           echo "CW_PUBLISH_ROOT=$RUNNER_TEMP/climawise-results" >> "$GITHUB_ENV"
-          bash SCRIPTS/run_daily.sh "$ICON_CYCLE" --dry-run
-          python3 -B SCRIPTS/download_icon.py --run "$ICON_CYCLE" --leads 3 6 9 --inventory > "$RUNNER_TEMP/icon-inventory.txt"
+          bash SCRIPTS/run_daily.sh "$cycle" --dry-run
+          python3 -B SCRIPTS/download_icon.py --run "$cycle" --leads 3 6 9 --inventory > "$RUNNER_TEMP/icon-inventory.txt"
           echo "Inventário ICON verificado."
           df -h "$RUNNER_TEMP"
       - name: Instalar dependências
@@ -51,7 +55,7 @@ jobs:
       - name: Guardar cartas e métricas
         uses: actions/upload-artifact@v4
         with:
-          name: climawise-wrf-3km-${{ inputs.icon_cycle }}
+          name: climawise-wrf-3km-${{ env.ICON_CYCLE }}
           path: |
             ${{ env.CW_PUBLISH_ROOT }}/oeste-pr-3km/6h/*/IMAGENS/*.png
             ${{ env.CW_PUBLISH_ROOT }}/oeste-pr-3km/6h/*/manifest.json
