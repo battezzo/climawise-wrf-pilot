@@ -1,0 +1,64 @@
+name: Piloto ClimaWise WRF 3 km
+
+on:
+  workflow_dispatch:
+    inputs:
+      icon_cycle:
+        description: "Rodada ICON em UTC (AAAAMMDDHH)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wrf-pilot
+  cancel-in-progress: false
+
+jobs:
+  forecast:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      CW_DOMAIN: oeste-pr-3km
+      CW_FORECAST_HOURS: "6"
+      CW_MPI_RANKS: "4"
+      WRF_BUILD_JOBS: "4"
+      OPENBLAS_NUM_THREADS: "1"
+      ICON_CYCLE: ${{ inputs.icon_cycle }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Conferir a rodada ICON e o espaço disponível
+        run: |
+          echo "CW_INSTALL_ROOT=$RUNNER_TEMP/climawise-wrf" >> "$GITHUB_ENV"
+          echo "CW_PUBLISH_ROOT=$RUNNER_TEMP/climawise-results" >> "$GITHUB_ENV"
+          bash SCRIPTS/run_daily.sh "$ICON_CYCLE" --dry-run
+          python3 -B SCRIPTS/download_icon.py --run "$ICON_CYCLE" --leads 3 6 9 --inventory > "$RUNNER_TEMP/icon-inventory.txt"
+          echo "Inventário ICON verificado."
+          df -h "$RUNNER_TEMP"
+      - name: Instalar dependências
+        run: sudo bash SCRIPTS/install_dependencies.sh
+      - name: Buscar fontes do WRF e dados geográficos oficiais
+        run: bash SCRIPTS/fetch_build_inputs.sh
+      - name: Executar e medir a rodada
+        run: bash SCRIPTS/measure_pilot.sh "$ICON_CYCLE"
+      - name: Guardar cartas e métricas
+        uses: actions/upload-artifact@v4
+        with:
+          name: climawise-wrf-3km-${{ inputs.icon_cycle }}
+          path: |
+            ${{ env.CW_PUBLISH_ROOT }}/oeste-pr-3km/6h/*/IMAGENS/*.png
+            ${{ env.CW_PUBLISH_ROOT }}/oeste-pr-3km/6h/*/manifest.json
+            ${{ runner.temp }}/wrf-pilot-metrics.txt
+          if-no-files-found: error
+          retention-days: 5
+      - name: Mostrar diagnóstico
+        if: failure()
+        run: |
+          shopt -s nullglob
+          for log in "$CW_INSTALL_ROOT"/logs/*compile.log "$CW_INSTALL_ROOT"/runs/*/logs/*.log; do
+            echo "----- $(basename "$log") -----"
+            tail -n 18 "$log"
+          done

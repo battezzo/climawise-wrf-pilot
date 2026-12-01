@@ -1,0 +1,7 @@
+WRF/
+WPS/
+GEOG/
+DAILY/
+CONFIG/countries/
+__pycache__/
+*.part
