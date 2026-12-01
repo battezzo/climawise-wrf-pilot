@@ -39,7 +39,11 @@ jobs:
           echo "Inventário ICON verificado."
           df -h "$RUNNER_TEMP"
       - name: Instalar dependências
-        run: sudo bash SCRIPTS/install_dependencies.sh
+        run: |
+          sudo sed -i -E 's#https?://security\.ubuntu\.com/ubuntu/?#https://archive.ubuntu.com/ubuntu/#g' /etc/apt/sources.list.d/ubuntu.sources
+          sudo bash SCRIPTS/install_dependencies.sh
+          /usr/bin/python3 -c 'import cartopy, eccodes, netCDF4, scipy, shapely'
+          echo "/usr/bin" >> "$GITHUB_PATH"
       - name: Buscar fontes do WRF e dados geográficos oficiais
         run: bash SCRIPTS/fetch_build_inputs.sh
       - name: Executar e medir a rodada
