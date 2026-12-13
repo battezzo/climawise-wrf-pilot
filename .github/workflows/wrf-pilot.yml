@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 355
     env:
       CW_DOMAIN: sp-sul-mg-3km
-      CW_FORECAST_HOURS: "${{ github.event_name == 'schedule' && '6' || '3' }}"
+      CW_FORECAST_HOURS: "${{ github.event_name == 'schedule' && '12' || '3' }}"
       CW_SINGLE_FRAME: "${{ github.event_name == 'schedule' && '0' || '1' }}"
       CW_ICON_START_LEAD: "${{ github.event_name == 'schedule' && '9' || '3' }}"
       CW_MPI_RANKS: "4"
