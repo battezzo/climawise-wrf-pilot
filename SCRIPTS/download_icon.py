@@ -31,13 +31,15 @@ def icon_cycle(value):
         raise argparse.ArgumentTypeError('A rodada ICON deve ser 00, 06, 12 ou 18 UTC.')
     return value
 
-def fetch(url, sink):
+def fetch(url, sink, *, validate=None):
     for retry in range(3):
         try:
             with urlopen(Request(url, headers={'User-Agent': 'ClimaWise WRF Experiment'}),timeout=35) as source:
                 shutil.copyfileobj(source, sink)
+            if validate is not None and not validate():
+                raise ValueError(f'GRIB2 inválido ou truncado: {url}')
             return
-        except OSError as error:
+        except (OSError, ValueError) as error:
             if isinstance(error, HTTPError) and error.code == 404:
                 raise
             sink.seek(0)
@@ -151,9 +153,10 @@ def download(args):
             temp = path.with_suffix('.grib2.part')
             try:
                 with temp.open('w+b') as out:
-                    fetch(url, out)
-                if not valid_grib(temp):
-                    raise ValueError(f'GRIB2 inválido ou truncado: {url}')
+                    def validate_temp():
+                        out.flush()
+                        return valid_grib(temp)
+                    fetch(url, out, validate=validate_temp)
                 temp.replace(path)
             finally:
                 temp.unlink(missing_ok=True)
