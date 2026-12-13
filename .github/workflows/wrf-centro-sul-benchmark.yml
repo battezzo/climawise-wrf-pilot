@@ -42,8 +42,8 @@ jobs:
           assert s.count(marker) == 1
           entry = """
               'centro-sul-3km': Domain(
-                  3000, 1243, 1039, -23.0, -50.5, (-16.0, -31.0),
-                  (-74, -27, -43, -5), (-76, -25, -45, -3), 'CENTRO_SUL_3KM',
+                  3000, 631, 601, -26.50, -50.50, (-21.0, -32.0),
+                  (-63, -38, -38, -15), (-65, -36, -40, -13), 'CENTRO_SUL_3KM',
               ),"""
           p.write_text(s.replace(marker, marker + entry), encoding='utf-8')
           PY
@@ -52,6 +52,7 @@ jobs:
           echo "CW_ROOT=$RUNNER_TEMP/wrf-benchmark" >> "$GITHUB_ENV"
           df -h "$RUNNER_TEMP"
           free -m
+          lscpu | grep -E '^(CPU[(]s[)]|Model name):' || true
           python3 -B SCRIPTS/download_icon.py --run "$ICON_CYCLE" --leads 9 12 --inventory
       - name: Instalar dependências
         if: steps.date.outputs.active == 'true'
@@ -92,7 +93,11 @@ jobs:
             find "$CW_ROOT" -type f -name '*.nc' -printf '%s %f\n' | sort -nr > "$dir/netcdf-sizes.txt"
             for f in "$CW_ROOT"/logs/* "$CW_ROOT"/run-benchmark/rsl.out.0000 "$CW_ROOT"/run-benchmark/rsl.error.0000; do
               [[ -f "$f" ]] || continue
-              tail -n 320 "$f" > "$dir/$(basename "$f")"
+              if [[ $(basename "$f") == runner-resources.txt ]]; then
+                cp "$f" "$dir/"
+              else
+                tail -n 320 "$f" > "$dir/$(basename "$f")"
+              fi
             done
             for f in "$CW_ROOT"/run-benchmark/wrfout*; do
               if [[ -f "$f" ]]; then stat -c '%s %n' "$f" >> "$dir/netcdf-sizes.txt"; fi
