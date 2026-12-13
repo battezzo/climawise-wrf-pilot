@@ -17,7 +17,7 @@ finish=$(date +%s)
 kill "$monitor" 2>/dev/null || true
 wait "$monitor" 2>/dev/null || true
 trap - EXIT
-logs="$CW_PUBLISH_ROOT/oeste-pr-3km/6h/$1/LOGS"
+logs="$CW_PUBLISH_ROOT/$CW_DOMAIN/${CW_FORECAST_HOURS}h/$1/LOGS"
 {
     printf 'Rodada ICON UTC: %s\n' "$1"
     printf 'Tempo real da preparação e integração (s): %s\n' "$((finish-start))"
@@ -27,4 +27,4 @@ logs="$CW_PUBLISH_ROOT/oeste-pr-3km/6h/$1/LOGS"
         grep -E 'Elapsed \(wall clock\)|Maximum resident set size' "$logs/$stage.log"
     done
 } | tee "$metrics"
-cat "$metrics" >> "$GITHUB_STEP_SUMMARY"
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then cat "$metrics" >> "$GITHUB_STEP_SUMMARY"; fi

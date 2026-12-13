@@ -27,7 +27,8 @@ def cartesian(lat,lon):
 def decode(path, expected_sha):
     with path.open('rb') as fp:
         if file_digest(fp,'sha256').hexdigest()!=expected_sha: raise ValueError(f'Hash inválido: {path}')
-    buf=bz2.decompress(path.read_bytes())
+    payload=path.read_bytes()
+    buf=bz2.decompress(payload) if payload.startswith(b'BZh') else payload
     if buf[:4]!=b'GRIB' or buf[7]!=2 or buf[-4:]!=b'7777' or int.from_bytes(buf[8:16],'big')!=len(buf):
         raise ValueError(f'GRIB2 incompleto: {path}')
     return ec.codes_new_from_message(buf)

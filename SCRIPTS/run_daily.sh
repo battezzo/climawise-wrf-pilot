@@ -8,9 +8,11 @@ export CW_DOMAIN=${CW_DOMAIN:-oeste-pr-2500m}
 publish_root=${CW_PUBLISH_ROOT:-"$CW_SHARED/DAILY"}
 cycle=${1:-$(date -u +%Y%m%d)06}
 forecast_hours=${CW_FORECAST_HOURS:-15}
-if [[ ! "$forecast_hours" =~ ^(6|15)$ ]]; then echo "Selecione 6 ou 15 horas de previsão." >&2; exit 2; fi
-leads=(3 6 9)
-if [[ $forecast_hours == 15 ]]; then leads+=(12 15 18); fi
+if [[ ! "$forecast_hours" =~ ^(3|6|15)$ ]]; then echo "Selecione 3, 6 ou 15 horas de previsão." >&2; exit 2; fi
+first_lead=${CW_ICON_START_LEAD:-3}
+[[ $first_lead =~ ^(3|9)$ ]] || { echo "O primeiro prazo ICON deve ser +3 ou +9 h." >&2; exit 2; }
+leads=()
+for ((lead=first_lead; lead<=first_lead+forecast_hours; lead+=3)); do leads+=("$lead"); done
 [[ $cycle =~ ^[0-9]{8}(00|06|12|18)$ ]] || { echo "Use uma rodada AAAAMMDDHH (UTC)." >&2; exit 2; }
 cycle_date="${cycle:0:8} ${cycle:8:2}:00 UTC"
 icon_run=$(date -u -d "$cycle_date" +%Y-%m-%dT%H:%M:%S+00:00)
@@ -37,12 +39,25 @@ if [[ ! -f "$final/manifest.json" ]]; then
     export TMPDIR="$CW_ROOT/tmp" MPLCONFIGDIR="$CW_ROOT/matplotlib"
     export OPENBLAS_NUM_THREADS=1
     trap 'echo "Rodada interrompida. Diagnóstico em $CW_ROOT"' ERR
-    bash "$scripts/install_wrf.sh" "$CW_INSTALL_ROOT" "$CW_SHARED"
+    if [[ ${CW_REUSE_COMPILED:-0} == 1 ]]; then
+        for binary in WRF-4.7.1/run/real.exe WRF-4.7.1/run/wrf.exe WPS-4.7.0/geogrid.exe WPS-4.7.0/ungrib.exe WPS-4.7.0/metgrid.exe; do
+            test -x "$CW_INSTALL_ROOT/$binary" || { echo "Executável existente indisponível: $binary" >&2; exit 4; }
+        done
+    else
+        bash "$scripts/install_wrf.sh" "$CW_INSTALL_ROOT" "$CW_SHARED"
+    fi
     if [[ ! -s "$CW_SHARED/GEOG/$geo_dir/ready.txt" ]]; then
         python3 -Bu "$scripts/extract_geog.py" --domain "$CW_DOMAIN"
     fi
-    python3 -Bu "$scripts/download_icon.py" --run "$cycle" --output "$CW_ROOT/icon-raw" --leads "${leads[@]}"
-    python3 -Bu "$scripts/prepare_icon.py" "$CW_ROOT/icon-raw/$cycle" "$CW_ROOT/icon" --domain "$CW_DOMAIN"
+    if [[ -n ${CW_ICON_ARCHIVE:-} ]]; then
+        icon_source="$CW_ICON_ARCHIVE/$cycle"
+        test -s "$icon_source/manifest.json" || { echo "Arquivo ICON ausente para $cycle." >&2; exit 6; }
+        python3 -B -c 'import json,sys; assert json.load(open(sys.argv[1]))["run"] == sys.argv[2], "Ciclo incompatível com o arquivo"' "$icon_source/manifest.json" "$cycle"
+    else
+        python3 -Bu "$scripts/download_icon.py" --run "$cycle" --output "$CW_ROOT/icon-raw" --leads "${leads[@]}"
+        icon_source="$CW_ROOT/icon-raw/$cycle"
+    fi
+    python3 -Bu "$scripts/prepare_icon.py" "$icon_source" "$CW_ROOT/icon" --domain "$CW_DOMAIN" --hours "${leads[@]}"
     bash "$scripts/run_wps.sh" full
     bash "$scripts/run_wrf.sh" full
 
@@ -82,9 +97,13 @@ for file in files:
             raise ValueError(f'Quadro sem refletividade válida: {file.name}')
         maximum = float(refl.max())
     expected.remove(valid)
+    if os.environ.get('CW_SINGLE_FRAME') == '1' and valid != end:
+        continue
     image = plot(file, shared, icon, root/'IMAGENS', domain_id)
     frames.append({'validUtc': valid.isoformat(), 'image': 'IMAGENS/'+image.name, 'maxDbz': maximum})
 
+if expected or not frames or (os.environ.get('CW_SINGLE_FRAME') == '1' and len(frames) != 1):
+    raise ValueError('Rodada incompleta ou quantidade de cartas inesperada.')
 manifest = {'source': 'WRF ClimaWise / ICON Global DWD', 'gridMeters': spacing, 'domain': domain_id,
             'iconRunUtc': icon.isoformat(), 'wrfStartUtc': start.isoformat(), 'wrfEndUtc': end.isoformat(), 'frames': frames}
 (root/'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
