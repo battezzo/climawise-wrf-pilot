@@ -2,7 +2,7 @@ name: Piloto ClimaWise WRF 3 km
 
 on:
   schedule:
-    - cron: '19 10 * * *'
+    - cron: '17 13 * * *' # 10:17 no horário de Brasília
   workflow_dispatch:
     inputs:
       icon_cycle:
@@ -22,8 +22,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      CW_DOMAIN: oeste-pr-3km
-      CW_FORECAST_HOURS: "6"
+      CW_DOMAIN: sp-sul-mg-3km
+      CW_FORECAST_HOURS: "${{ github.event_name == 'schedule' && '6' || '3' }}"
+      CW_SINGLE_FRAME: "${{ github.event_name == 'schedule' && '0' || '1' }}"
+      CW_ICON_START_LEAD: "${{ github.event_name == 'schedule' && '9' || '3' }}"
       CW_MPI_RANKS: "4"
       WRF_BUILD_JOBS: "4"
       OPENBLAS_NUM_THREADS: "1"
@@ -33,13 +35,21 @@ jobs:
         with:
           persist-credentials: false
       - name: Conferir a rodada ICON e o espaço disponível
+        shell: bash
         run: |
-          cycle="${ICON_CYCLE:-$(date -u +%Y%m%d)06}"
+          set -euo pipefail
+          cycle="$ICON_CYCLE"
+          if [[ -z "$cycle" ]]; then
+            cycle="$(date -u +%Y%m%d)06"
+          fi
+          leads=()
+          for ((lead=CW_ICON_START_LEAD; lead<=CW_ICON_START_LEAD+CW_FORECAST_HOURS; lead+=3)); do leads+=("$lead"); done
           echo "ICON_CYCLE=$cycle" >> "$GITHUB_ENV"
           echo "CW_INSTALL_ROOT=$RUNNER_TEMP/climawise-wrf" >> "$GITHUB_ENV"
           echo "CW_PUBLISH_ROOT=$RUNNER_TEMP/climawise-results" >> "$GITHUB_ENV"
+          echo "CW_THOMPSON_CACHE=$RUNNER_TEMP/climawise-wrf/thompson-cache" >> "$GITHUB_ENV"
           bash SCRIPTS/run_daily.sh "$cycle" --dry-run
-          python3 -B SCRIPTS/download_icon.py --run "$cycle" --leads 3 6 9 --inventory > "$RUNNER_TEMP/icon-inventory.txt"
+          python3 -B SCRIPTS/download_icon.py --run "$cycle" --leads "${leads[@]}" --inventory | tee "$RUNNER_TEMP/icon-inventory.txt"
           echo "Inventário ICON verificado."
           df -h "$RUNNER_TEMP"
       - name: Instalar dependências
@@ -48,6 +58,15 @@ jobs:
           sudo bash SCRIPTS/install_dependencies.sh
           /usr/bin/python3 -c 'import cartopy, eccodes, netCDF4, scipy, shapely'
           echo "/usr/bin" >> "$GITHUB_PATH"
+      - name: Reutilizar motor, geografia e tabelas físicas já validadas
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/climawise-wrf/WRF-4.7.1
+            ${{ runner.temp }}/climawise-wrf/WPS-4.7.0
+            ${{ runner.temp }}/climawise-wrf/thompson-cache
+            GEOG/SP_SUL_MG_3KM
+          key: wrf-pilot-ubuntu24-x64-v1-${{ hashFiles('SCRIPTS/install_dependencies.sh', 'SCRIPTS/install_wrf.sh', 'SCRIPTS/fetch_build_inputs.sh', 'SCRIPTS/wrf_domains.py', 'SCRIPTS/extract_geog.py', 'SCRIPTS/configure_domain.py') }}
       - name: Buscar fontes do WRF e dados geográficos oficiais
         run: bash SCRIPTS/fetch_build_inputs.sh
       - name: Executar e medir a rodada
@@ -57,8 +76,8 @@ jobs:
         with:
           name: climawise-wrf-3km-${{ env.ICON_CYCLE }}
           path: |
-            ${{ env.CW_PUBLISH_ROOT }}/oeste-pr-3km/6h/*/IMAGENS/*.png
-            ${{ env.CW_PUBLISH_ROOT }}/oeste-pr-3km/6h/*/manifest.json
+            ${{ env.CW_PUBLISH_ROOT }}/sp-sul-mg-3km/${{ env.CW_FORECAST_HOURS }}h/*/IMAGENS/*.png
+            ${{ env.CW_PUBLISH_ROOT }}/sp-sul-mg-3km/${{ env.CW_FORECAST_HOURS }}h/*/manifest.json
             ${{ runner.temp }}/wrf-pilot-metrics.txt
           if-no-files-found: error
           retention-days: 5

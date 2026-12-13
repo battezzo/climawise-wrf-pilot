@@ -35,6 +35,15 @@ if [[ "$mode" == benchmark ]]; then
 fi
 /usr/bin/time -v mpirun --use-hwthread-cpus --bind-to hwthread -np "$ranks" ./wrf.exe >"$root/logs/wrf-$mode.log" 2>&1
 grep -q 'SUCCESS COMPLETE WRF' rsl.out.0000
+if [[ "$mode" == full && -n ${CW_THOMPSON_CACHE:-} ]]; then
+  mkdir -p "$CW_THOMPSON_CACHE"
+  for table in qr_acr_qg_V4.dat qr_acr_qsV2.dat freezeH2O.dat; do
+    if [[ -s "$table" && ! -s "$CW_THOMPSON_CACHE/$table" ]]; then
+      cp "$table" "$CW_THOMPSON_CACHE/.$table.tmp"
+      mv -T -- "$CW_THOMPSON_CACHE/.$table.tmp" "$CW_THOMPSON_CACHE/$table"
+    fi
+  done
+fi
 if [[ "$mode" == full ]]; then
  if [[ -n "${CW_RESULTS:-}" ]]; then
   mkdir -p "$CW_RESULTS"/{OUTPUT,LOGS,CONFIG}

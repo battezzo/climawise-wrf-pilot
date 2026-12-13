@@ -82,6 +82,11 @@ def plot(file,root,init,output_dir=None,domain_id=DEFAULT_DOMAIN):
         'Porto Alegre':(-51.23,-30.03), 'São Paulo':(-46.63,-23.55), 'Rio de Janeiro':(-43.17,-22.91),
         'Pouso Alegre':(-45.94,-22.23), 'Juiz de Fora':(-43.34,-21.76),
     }
+    if domain_id == 'sp-sul-mg-3km':
+        cities = {'São Paulo':(-46.63,-23.55), 'Campinas':(-47.06,-22.91),
+                  'São José dos Campos':(-45.89,-23.19), 'Poços de Caldas':(-46.56,-21.79),
+                  'Pouso Alegre':(-45.94,-22.23), 'Passos':(-46.61,-20.72),
+                  'Varginha':(-45.43,-21.55)}
     for name,(x,y) in cities.items():
         ax.plot(x,y,'.',color='#252831',markersize=4,transform=plate,zorder=6)
         right=name in {'Cascavel','Francisco Beltrão','Palotina','Santa Helena','Puerto Iguazú'}
