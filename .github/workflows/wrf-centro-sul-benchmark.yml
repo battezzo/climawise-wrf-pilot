@@ -1,0 +1,108 @@
+name: WRF Centro-Sul 3 km - teste de capacidade
+on:
+  schedule:
+    - cron: '17 7 14 12 *'
+permissions:
+  contents: read
+concurrency:
+  group: wrf-centro-sul-benchmark
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 135
+    env:
+      CW_DOMAIN: centro-sul-3km
+      CW_MPI_RANKS: '4'
+      WRF_BUILD_JOBS: '4'
+      OPENBLAS_NUM_THREADS: '1'
+      ICON_CYCLE: '2026121400'
+      CW_START: '2026-12-14_09:00:00'
+      CW_END: '2026-12-14_12:00:00'
+    steps:
+      - name: Limitar execução a 14 de dezembro de 2026
+        id: date
+        run: |
+          if [[ $(date -u +%F) == 2026-12-14 ]]; then
+            echo 'active=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.date.outputs.active == 'true'
+        with:
+          persist-credentials: false
+      - name: Preparar domínio e verificar ICON
+        if: steps.date.outputs.active == 'true'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('SCRIPTS/wrf_domains.py')
+          s = p.read_text(encoding='utf-8')
+          marker = "DOMAINS = {"
+          assert s.count(marker) == 1
+          entry = """
+              'centro-sul-3km': Domain(
+                  3000, 1243, 1039, -23.0, -50.5, (-16.0, -31.0),
+                  (-74, -27, -43, -5), (-76, -25, -45, -3), 'CENTRO_SUL_3KM',
+              ),"""
+          p.write_text(s.replace(marker, marker + entry), encoding='utf-8')
+          PY
+          echo "CW_SHARED=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "CW_INSTALL_ROOT=$RUNNER_TEMP/climawise-wrf" >> "$GITHUB_ENV"
+          echo "CW_ROOT=$RUNNER_TEMP/wrf-benchmark" >> "$GITHUB_ENV"
+          df -h "$RUNNER_TEMP"
+          free -m
+          python3 -B SCRIPTS/download_icon.py --run "$ICON_CYCLE" --leads 9 12 --inventory
+      - name: Instalar dependências
+        if: steps.date.outputs.active == 'true'
+        run: |
+          sudo sed -i -E 's#https?://security\.ubuntu\.com/ubuntu/?#https://archive.ubuntu.com/ubuntu/#g' /etc/apt/sources.list.d/ubuntu.sources
+          sudo bash SCRIPTS/install_dependencies.sh
+          /usr/bin/python3 -c 'import cartopy, eccodes, netCDF4, scipy, shapely'
+          echo '/usr/bin' >> "$GITHUB_PATH"
+      - name: Inicializar WPS e medir 12 minutos simulados
+        if: steps.date.outputs.active == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$CW_ROOT/logs"
+          (
+            while true; do
+              printf '%s ' "$(date -u +%FT%TZ)"
+              awk '/MemAvailable:/ {printf "mem_available_kib=%s ", $2}' /proc/meminfo
+              df -Pk "$CW_ROOT" | awk 'NR==2 {print "disk_free_kib=" $4}'
+              sleep 5
+            done
+          ) > "$CW_ROOT/logs/runner-resources.txt" &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          bash SCRIPTS/fetch_build_inputs.sh
+          bash SCRIPTS/install_wrf.sh "$CW_INSTALL_ROOT" "$CW_SHARED"
+          python3 -Bu SCRIPTS/extract_geog.py --domain "$CW_DOMAIN"
+          python3 -Bu SCRIPTS/download_icon.py --run "$ICON_CYCLE" --leads 9 12 --output "$CW_ROOT/icon-raw"
+          python3 -Bu SCRIPTS/prepare_icon.py "$CW_ROOT/icon-raw/$ICON_CYCLE" "$CW_ROOT/icon" --domain "$CW_DOMAIN" --hours 9 12
+          bash SCRIPTS/run_wps.sh full
+          bash SCRIPTS/run_wrf.sh benchmark 12
+      - name: Registrar medições e diagnóstico
+        if: always() && steps.date.outputs.active == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/benchmark-summary"
+          dir="$RUNNER_TEMP/benchmark-summary"
+          if [[ -d "${CW_ROOT:-/nonexistent}" ]]; then
+            find "$CW_ROOT" -type f -name '*.nc' -printf '%s %f\n' | sort -nr > "$dir/netcdf-sizes.txt"
+            for f in "$CW_ROOT"/logs/* "$CW_ROOT"/run-benchmark/rsl.out.0000 "$CW_ROOT"/run-benchmark/rsl.error.0000; do
+              [[ -f "$f" ]] || continue
+              tail -n 320 "$f" > "$dir/$(basename "$f")"
+            done
+            for f in "$CW_ROOT"/run-benchmark/wrfout*; do
+              if [[ -f "$f" ]]; then stat -c '%s %n' "$f" >> "$dir/netcdf-sizes.txt"; fi
+            done
+          fi
+          df -h "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.date.outputs.active == 'true'
+        with:
+          name: wrf-centro-sul-3km-benchmark-20261214
+          path: ${{ runner.temp }}/benchmark-summary/
+          if-no-files-found: warn
+          retention-days: 5
