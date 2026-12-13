@@ -1,6 +1,8 @@
 name: Piloto ClimaWise WRF 3 km
 
 on:
+  push:
+    branches: [qa/wrf-sudeste]
   schedule:
     - cron: '17 13 * * *' # 10:17 no horário de Brasília
   workflow_dispatch:
@@ -40,7 +42,11 @@ jobs:
           set -euo pipefail
           cycle="$ICON_CYCLE"
           if [[ -z "$cycle" ]]; then
-            cycle="$(date -u +%Y%m%d)06"
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              cycle="$(python3 -B SCRIPTS/download_icon.py --latest-ready --leads 3 6)"
+            else
+              cycle="$(date -u +%Y%m%d)06"
+            fi
           fi
           leads=()
           for ((lead=CW_ICON_START_LEAD; lead<=CW_ICON_START_LEAD+CW_FORECAST_HOURS; lead+=3)); do leads+=("$lead"); done
