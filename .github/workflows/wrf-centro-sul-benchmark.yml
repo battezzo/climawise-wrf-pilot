@@ -1,5 +1,6 @@
 name: WRF Sudeste 3 km - teste de capacidade
 on:
+  workflow_dispatch:
   schedule:
     - cron: '17 7 14 12 *'
 permissions:
