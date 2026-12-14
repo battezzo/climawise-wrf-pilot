@@ -1,4 +1,4 @@
-name: WRF Centro-Sul 3 km - teste de capacidade
+name: WRF Sudeste 3 km - teste de capacidade
 on:
   schedule:
     - cron: '17 7 14 12 *'
@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 135
     env:
-      CW_DOMAIN: centro-sul-3km
+      CW_DOMAIN: sudeste-completo-3km
       CW_MPI_RANKS: '4'
       WRF_BUILD_JOBS: '4'
       OPENBLAS_NUM_THREADS: '1'
@@ -41,9 +41,9 @@ jobs:
           marker = "DOMAINS = {"
           assert s.count(marker) == 1
           entry = """
-              'centro-sul-3km': Domain(
-                  3000, 631, 601, -26.50, -50.50, (-21.0, -32.0),
-                  (-63, -38, -38, -15), (-65, -36, -40, -13), 'CENTRO_SUL_3KM',
+              'sudeste-completo-3km': Domain(
+                  3000, 561, 511, -19.70, -46.40, (-15.0, -25.0),
+                  (-59, -34, -31, -8), (-61, -32, -33, -6), 'SUDESTE_3KM',
               ),"""
           p.write_text(s.replace(marker, marker + entry), encoding='utf-8')
           PY
@@ -107,7 +107,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && steps.date.outputs.active == 'true'
         with:
-          name: wrf-centro-sul-3km-benchmark-20261214
+          name: wrf-sudeste-completo-3km-benchmark-20261214
           path: ${{ runner.temp }}/benchmark-summary/
           if-no-files-found: warn
           retention-days: 5
