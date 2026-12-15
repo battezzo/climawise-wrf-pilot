@@ -2,7 +2,7 @@ name: Piloto ClimaWise WRF 3 km
 
 on:
   schedule:
-    - cron: '17 13 * * *' # 10:17 no horário de Brasília
+    - cron: '40 7 * * *' # 04:40 de Brasília; o GitHub pode atrasar a fila
   workflow_dispatch:
     inputs:
       icon_cycle:
@@ -17,6 +17,8 @@ on:
         options:
           - teste-3h
           - diario-12h
+          - sul-12h
+          - sul-oeste-pr-12h
 
 permissions:
   contents: read
@@ -30,10 +32,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      CW_DOMAIN: sp-sul-mg-3km
-      CW_FORECAST_HOURS: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h') && '12' || '3' }}"
-      CW_SINGLE_FRAME: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h') && '0' || '1' }}"
-      CW_ICON_START_LEAD: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h') && '9' || '3' }}"
+      CW_DOMAIN: ${{ inputs.forecast_profile == 'sul-oeste-pr-12h' && 'sul-oeste-pr-3km' || ((github.event_name == 'schedule' || inputs.forecast_profile == 'sul-12h') && 'sul-completo-3km' || 'sp-sul-mg-3km') }}
+      CW_FORECAST_HOURS: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '12' || '3' }}"
+      CW_SINGLE_FRAME: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '0' || '1' }}"
+      CW_ICON_START_LEAD: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '9' || '3' }}"
       CW_MPI_RANKS: "4"
       WRF_BUILD_JOBS: "4"
       OPENBLAS_NUM_THREADS: "1"
@@ -42,12 +44,46 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Preparar grade Sul e saídas de duas em duas horas
+        if: startsWith(env.CW_DOMAIN, 'sul-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def edit(file, before, after):
+              path = Path('SCRIPTS') / file
+              source = path.read_text()
+              if source.count(before) != 1:
+                  raise RuntimeError(f'Contexto inesperado em {file}: {before!r}')
+              path.write_text(source.replace(before, after), encoding='utf-8')
+
+          edit('wrf_domains.py', 'DOMAINS = {', '''DOMAINS = {
+              'sul-completo-3km': Domain(
+                  3000, 337, 445, -28.10, -52.70, (-24.0, -33.0),
+                  (-61, -44, -36, -19), (-63, -42, -38, -17), 'SUL_COMPLETO_3KM',
+              ),
+              'sul-oeste-pr-3km': Domain(
+                  3000, 325, 397, -28.75, -52.88, (-24.0, -33.0),
+                  (-61, -44, -36, -20), (-63, -42, -38, -18), 'SUL_OESTE_PR_3KM',
+              ),''')
+          edit('configure_domain.py', 'history_interval=args.benchmark_minutes or 60',
+               'history_interval=args.benchmark_minutes or 120')
+          edit('configure_domain.py', 'restart_interval = 360,', 'restart_interval = 1440,')
+          edit('run_daily.sh', 'range(int((end-start).total_seconds()/3600)+1)',
+               'range(0, int((end-start).total_seconds()/3600)+1, 2)')
+          edit('run_wrf.sh', 'do cp "$file" "$CW_RESULTS/OUTPUT/',
+               'do mv -T -- "$file" "$CW_RESULTS/OUTPUT/')
+          PY
       - name: Conferir a rodada ICON e o espaço disponível
         shell: bash
         run: |
           set -euo pipefail
           cycle="$ICON_CYCLE"
-          if [[ -z "$cycle" ]]; then
+          if [[ "$CW_DOMAIN" == sul-* ]]; then
+            cycle="$(date -u +%Y%m%d)00"
+          elif [[ -z "$cycle" ]]; then
             cycle="$(date -u +%Y%m%d)06"
           fi
           leads=()
@@ -57,7 +93,14 @@ jobs:
           echo "CW_PUBLISH_ROOT=$RUNNER_TEMP/climawise-results" >> "$GITHUB_ENV"
           echo "CW_THOMPSON_CACHE=$RUNNER_TEMP/climawise-wrf/thompson-cache" >> "$GITHUB_ENV"
           bash SCRIPTS/run_daily.sh "$cycle" --dry-run
-          python3 -B SCRIPTS/download_icon.py --run "$cycle" --leads "${leads[@]}" --inventory | tee "$RUNNER_TEMP/icon-inventory.txt"
+          for attempt in 1 2 3 4; do
+            if timeout 180 python3 -B SCRIPTS/download_icon.py --run "$cycle" --leads "${leads[@]}" --inventory > "$RUNNER_TEMP/icon-inventory.txt" 2>&1; then
+              break
+            fi
+            tail -n 18 "$RUNNER_TEMP/icon-inventory.txt"
+            if [[ "$CW_DOMAIN" != sul-* || $attempt == 4 ]]; then exit 1; fi
+            sleep 180
+          done
           echo "Inventário ICON verificado."
           df -h "$RUNNER_TEMP"
       - name: Instalar dependências
@@ -74,7 +117,9 @@ jobs:
             ${{ runner.temp }}/climawise-wrf/WPS-4.7.0
             ${{ runner.temp }}/climawise-wrf/thompson-cache
             GEOG/SP_SUL_MG_3KM
-          key: wrf-pilot-ubuntu24-x64-v1-${{ hashFiles('SCRIPTS/install_dependencies.sh', 'SCRIPTS/install_wrf.sh', 'SCRIPTS/fetch_build_inputs.sh', 'SCRIPTS/wrf_domains.py', 'SCRIPTS/extract_geog.py', 'SCRIPTS/configure_domain.py') }}
+            GEOG/SUL_COMPLETO_3KM
+            GEOG/SUL_OESTE_PR_3KM
+          key: wrf-pilot-ubuntu24-x64-v2-${{ env.CW_DOMAIN }}-${{ hashFiles('SCRIPTS/install_dependencies.sh', 'SCRIPTS/install_wrf.sh', 'SCRIPTS/fetch_build_inputs.sh', 'SCRIPTS/wrf_domains.py', 'SCRIPTS/extract_geog.py', 'SCRIPTS/configure_domain.py') }}
       - name: Buscar fontes do WRF e dados geográficos oficiais
         run: bash SCRIPTS/fetch_build_inputs.sh
       - name: Executar e medir a rodada
@@ -84,8 +129,8 @@ jobs:
         with:
           name: climawise-wrf-3km-${{ env.ICON_CYCLE }}
           path: |
-            ${{ env.CW_PUBLISH_ROOT }}/sp-sul-mg-3km/${{ env.CW_FORECAST_HOURS }}h/*/IMAGENS/*.png
-            ${{ env.CW_PUBLISH_ROOT }}/sp-sul-mg-3km/${{ env.CW_FORECAST_HOURS }}h/*/manifest.json
+            ${{ env.CW_PUBLISH_ROOT }}/${{ env.CW_DOMAIN }}/${{ env.CW_FORECAST_HOURS }}h/*/IMAGENS/*.png
+            ${{ env.CW_PUBLISH_ROOT }}/${{ env.CW_DOMAIN }}/${{ env.CW_FORECAST_HOURS }}h/*/manifest.json
             ${{ runner.temp }}/wrf-pilot-metrics.txt
           if-no-files-found: error
           retention-days: 5
