@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      CW_DOMAIN: ${{ inputs.forecast_profile == 'sul-oeste-pr-12h' && 'sul-oeste-pr-3km' || ((github.event_name == 'schedule' || inputs.forecast_profile == 'sul-12h') && 'sul-completo-3km' || 'sp-sul-mg-3km') }}
+      CW_DOMAIN: ${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'sul-oeste-pr-12h') && 'sul-oeste-pr-3km' || (inputs.forecast_profile == 'sul-12h' && 'sul-completo-3km' || 'sp-sul-mg-3km') }}
       CW_FORECAST_HOURS: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '12' || '3' }}"
       CW_SINGLE_FRAME: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '0' || '1' }}"
       CW_ICON_START_LEAD: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '9' || '3' }}"
