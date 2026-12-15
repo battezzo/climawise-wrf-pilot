@@ -19,6 +19,7 @@ on:
           - diario-12h
           - sul-12h
           - sul-oeste-pr-12h
+          - sul-parana-12h
 
 permissions:
   contents: read
@@ -32,7 +33,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      CW_DOMAIN: ${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'sul-oeste-pr-12h') && 'sul-oeste-pr-3km' || (inputs.forecast_profile == 'sul-12h' && 'sul-completo-3km' || 'sp-sul-mg-3km') }}
+      CW_DOMAIN: ${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'sul-parana-12h') && 'sul-parana-3km' || (inputs.forecast_profile == 'sul-oeste-pr-12h' && 'sul-oeste-pr-3km' || (inputs.forecast_profile == 'sul-12h' && 'sul-completo-3km' || 'sp-sul-mg-3km')) }}
       CW_FORECAST_HOURS: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '12' || '3' }}"
       CW_SINGLE_FRAME: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '0' || '1' }}"
       CW_ICON_START_LEAD: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '9' || '3' }}"
@@ -60,6 +61,10 @@ jobs:
               path.write_text(source.replace(before, after), encoding='utf-8')
 
           edit('wrf_domains.py', 'DOMAINS = {', '''DOMAINS = {
+              'sul-parana-3km': Domain(
+                  3000, 281, 221, -24.65, -51.50, (-22.0, -27.0),
+                  (-58, -45, -30, -19), (-60, -43, -32, -17), 'SUL_PARANA_3KM',
+              ),
               'sul-completo-3km': Domain(
                   3000, 337, 445, -28.10, -52.70, (-24.0, -33.0),
                   (-61, -44, -36, -19), (-63, -42, -38, -17), 'SUL_COMPLETO_3KM',
@@ -124,6 +129,7 @@ jobs:
             GEOG/SP_SUL_MG_3KM
             GEOG/SUL_COMPLETO_3KM
             GEOG/SUL_OESTE_PR_3KM
+            GEOG/SUL_PARANA_3KM
           key: wrf-pilot-ubuntu24-x64-v2-${{ env.CW_DOMAIN }}-${{ hashFiles('SCRIPTS/install_dependencies.sh', 'SCRIPTS/install_wrf.sh', 'SCRIPTS/fetch_build_inputs.sh', 'SCRIPTS/wrf_domains.py', 'SCRIPTS/extract_geog.py', 'SCRIPTS/configure_domain.py') }}
       - name: Buscar fontes do WRF e dados geográficos oficiais
         run: bash SCRIPTS/fetch_build_inputs.sh
