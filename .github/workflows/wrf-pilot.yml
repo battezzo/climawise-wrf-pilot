@@ -81,10 +81,15 @@ jobs:
         run: |
           set -euo pipefail
           cycle="$ICON_CYCLE"
-          if [[ "$CW_DOMAIN" == sul-* ]]; then
+          if [[ "$CW_DOMAIN" == sul-* && -z "$cycle" ]]; then
             cycle="$(date -u +%Y%m%d)00"
           elif [[ -z "$cycle" ]]; then
             cycle="$(date -u +%Y%m%d)06"
+          fi
+          # No teste manual 12Z, começar a janela às 12h de Brasília (+3 UTC).
+          if [[ "$CW_DOMAIN" == sul-* && "$cycle" == ????????12 ]]; then
+            CW_ICON_START_LEAD=3
+            echo "CW_ICON_START_LEAD=$CW_ICON_START_LEAD" >> "$GITHUB_ENV"
           fi
           leads=()
           for ((lead=CW_ICON_START_LEAD; lead<=CW_ICON_START_LEAD+CW_FORECAST_HOURS; lead+=3)); do leads+=("$lead"); done
