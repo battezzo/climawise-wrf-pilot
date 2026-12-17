@@ -1,0 +1,68 @@
+name: Entrega WRF Paraná 00Z
+on:
+  workflow_run:
+    workflows: [Piloto ClimaWise WRF 3 km]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: ID da execução WRF confirmada
+        type: string
+        required: true
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: wrf-parana-00z-delivery
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'battezzo/climawise-wrf-pilot' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+    steps:
+      - name: Validar cartas e disponibilizar pacote por rodada
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          repo="$GITHUB_REPOSITORY"
+          run="$(gh api "repos/$repo/actions/runs/$RUN_ID")"
+          jq -e '.head_branch=="main" and .path==".github/workflows/wrf-pilot.yml" and .conclusion=="success" and .head_repository.full_name=="battezzo/climawise-wrf-pilot"' <<<"$run" >/dev/null
+          cycle="$(TZ=America/Sao_Paulo date -d "$(jq -r .created_at <<<"$run")" +%Y%m%d)00"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run && "$cycle" != "$(TZ=America/Sao_Paulo date +%Y%m%d)00" ]]; then exit 0; fi
+          tag="wrf-parana-$cycle"
+          if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then exit 0; fi
+          a="$(gh api "repos/$repo/actions/runs/$RUN_ID/artifacts" | jq -c --arg n "climawise-wrf-3km-$cycle" '.artifacts[] | select(.name==$n and .expired==false and .size_in_bytes>0 and .size_in_bytes<30000000)')"
+          if [[ -z "$a" && "$GITHUB_EVENT_NAME" == workflow_run ]]; then exit 0; fi
+          id="$(jq -er .id <<<"$a")"
+          sha="$(jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$")) | split(":")[1]' <<<"$a")"
+          pkg="climawise-wrf-$cycle.zip"
+          gh api "repos/$repo/actions/artifacts/$id/zip" > "$pkg"
+          printf '%s  %s
+' "$sha" "$pkg" | sha256sum -c -
+          python3 - "$pkg" "$cycle" <<'PY'
+          import datetime as d, json, struct, sys, zipfile
+          name, cycle = sys.argv[1:]
+          now = d.datetime.strptime(cycle, '%Y%m%d%H').replace(tzinfo=d.timezone.utc)
+          start = now + d.timedelta(hours=9)
+          end = start + d.timedelta(hours=12)
+          base = 'climawise-results/sul-parana-3km/12h/'+cycle+'/'
+          step = 1 if cycle == '2026121700' else 2
+          with zipfile.ZipFile(name) as z:
+              assert z.testzip() is None
+              m=json.loads(z.read(base+'manifest.json'))
+              assert (m['source'],m['domain'],m['gridMeters'],m['iconRunUtc'],m['wrfStartUtc'],m['wrfEndUtc']) == ('WRF ClimaWise / ICON Global DWD','sul-parana-3km',3000,now.isoformat(),start.isoformat(),end.isoformat())
+              frames=m['frames']
+              assert len(frames)==1+12//step
+              for i,f in enumerate(frames):
+                  valid=start+d.timedelta(hours=i*step)
+                  file='IMAGENS/ClimaWise_WRF_3000m_'+valid.strftime('%Y%m%d_%H%M')+'UTC.png'
+                  assert f['validUtc']==valid.isoformat() and f['image']==file
+                  b=z.read(base+file)
+                  assert b.startswith(bytes.fromhex('89504e470d0a1a0a')) and struct.unpack('>II',b[16:24])==(1600,1476)
+          PY
+          gh release create "$tag" "$pkg" -R "$repo" --target "$(jq -r .head_sha <<<"$run")" --latest=false --title "WRF Paraná 3 km $cycle UTC" --notes "Refletividade prevista pelo WRF/ICON; não é radar observado. Execução Actions: $RUN_ID."
