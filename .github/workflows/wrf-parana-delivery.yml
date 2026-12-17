@@ -42,8 +42,7 @@ jobs:
           sha="$(jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$")) | split(":")[1]' <<<"$a")"
           pkg="climawise-wrf-$cycle.zip"
           gh api "repos/$repo/actions/artifacts/$id/zip" > "$pkg"
-          printf '%s  %s
-' "$sha" "$pkg" | sha256sum -c -
+          echo "$sha  $pkg" | sha256sum -c -
           python3 - "$pkg" "$cycle" <<'PY'
           import datetime as d, json, struct, sys, zipfile
           name, cycle = sys.argv[1:]
