@@ -194,6 +194,42 @@ jobs:
             ${{ runner.temp }}/wrf-pilot-metrics.txt
           if-no-files-found: error
           retention-days: 5
+      - name: Preparar sondagens regionais criptografadas
+        id: soundings
+        continue-on-error: true
+        if: ${{ success() && env.CW_DOMAIN == 'sul-parana-3km' && env.CW_FORECAST_HOURS == '12' && github.ref == 'refs/heads/main' && env.ICON_CYCLE >= '2026121900' && endsWith(env.ICON_CYCLE, '00') }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export OPENBLAS_NUM_THREADS=1
+          private="$(mktemp -d "$RUNNER_TEMP/wrf-soundings.XXXXXXXX")"
+          trap 'rm -rf -- "$private"' EXIT
+          cp SCRIPTS/sounding-recipient-public.pem "$private/recipient.pem"
+          openssl x509 -in "$private/recipient.pem" -noout -checkend 86400
+          python3 -m venv "$private/venv"
+          "$private/venv/bin/pip" install --only-binary=:all: 'numpy==1.26.4' 'scipy==1.13.1' 'netCDF4==1.7.2' 'metpy==1.7.1' 'pint==0.24.4' 'pandas==2.2.3' 'xarray==2024.11.0' 'matplotlib==3.9.4'
+          "$private/venv/bin/pip" check
+          "$private/venv/bin/python" -c 'import numpy, scipy, netCDF4, metpy'
+          mkdir -p "$RUNNER_TEMP/soundings-encrypted"
+          "$private/venv/bin/python" SCRIPTS/export_municipal_soundings.py \
+            --root "$CW_PUBLISH_ROOT/$CW_DOMAIN/12h/$ICON_CYCLE" \
+            --cycle "$ICON_CYCLE" --recipient-cert "$private/recipient.pem" \
+            --output "$RUNNER_TEMP/soundings-encrypted/WRF-soundings-$ICON_CYCLE.cms"
+          test -s "$RUNNER_TEMP/soundings-encrypted/WRF-soundings-$ICON_CYCLE.cms"
+          echo "ciphertext_ready=true" >> "$GITHUB_OUTPUT"
+      - name: Guardar exclusivamente sondagens criptografadas
+        if: ${{ steps.soundings.outputs.ciphertext_ready == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: climawise-wrf-sondagens-criptografadas-${{ env.ICON_CYCLE }}
+          path: ${{ runner.temp }}/soundings-encrypted/WRF-soundings-${{ env.ICON_CYCLE }}.cms
+          if-no-files-found: error
+          retention-days: 5
+      - name: Diagnóstico privado de sondagens (não afeta mapas)
+        if: ${{ always() && steps.soundings.outcome == 'failure' }}
+        run: echo "::warning::Sondagens não atualizadas. Cartas de refletividade preservadas."
+
       - name: Mostrar diagnóstico
         if: failure()
         run: |
