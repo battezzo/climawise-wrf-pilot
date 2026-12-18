@@ -64,4 +64,7 @@ jobs:
                   b=z.read(base+file)
                   assert b.startswith(bytes.fromhex('89504e470d0a1a0a')) and struct.unpack('>II',b[16:24])==(1600,1476)
           PY
-          gh release create "$tag" "$pkg" -R "$repo" --target "$(jq -r .head_sha <<<"$run")" --latest=false --title "WRF Paraná 3 km $cycle UTC" --notes "Refletividade prevista pelo WRF/ICON; não é radar observado. Execução Actions: $RUN_ID."
+          source_sha="$(jq -er .head_sha <<<"$run")"
+          [[ "$source_sha" =~ ^[a-f0-9]{40}$ ]]
+          # Tag the current default branch; the actual forecast source commit and artifact SHA remain recorded below.
+          gh release create "$tag" "$pkg" -R "$repo" --target main --latest=false --title "WRF Paraná 3 km $cycle UTC" --notes "Refletividade prevista pelo WRF/ICON; não é radar observado. Execução Actions: $RUN_ID. Commit da previsão: $source_sha. SHA-256 do artefato: $sha."
