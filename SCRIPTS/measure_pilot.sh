@@ -17,9 +17,10 @@ for name,old,new in [('configure_domain.py','history_interval=args.benchmark_min
     p.write_text(s.replace(old,new))
 PYCONFIG
 # Isolated venv; install before integrating so a missing dependency does not burn compute.
-python3 -m venv --system-site-packages "$RUNNER_TEMP/sounding-venv"
-"$RUNNER_TEMP/sounding-venv/bin/python" -m pip install --disable-pip-version-check metpy==1.7.1
-"$RUNNER_TEMP/sounding-venv/bin/python" -c 'import netCDF4, metpy, matplotlib; print("Sounding dependencies validated")'
+python3 -m venv "$RUNNER_TEMP/sounding-venv"
+"$RUNNER_TEMP/sounding-venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: numpy==1.26.4 scipy==1.13.1 pandas==2.2.3 xarray==2024.11.0 matplotlib==3.9.4 netCDF4==1.7.2 metpy==1.7.1 pint==0.24.4
+"$RUNNER_TEMP/sounding-venv/bin/python" -m pip check
+"$RUNNER_TEMP/sounding-venv/bin/python" -c 'import numpy, netCDF4, metpy, matplotlib, scipy; from metpy.plots import SkewT, Hodograph; assert numpy.__version__ == "1.26.4"; print("Sounding dependencies validated", numpy.__version__, netCDF4.__version__, metpy.__version__)'
 metrics="$RUNNER_TEMP/wrf-pilot-metrics.txt"
 start=$(date +%s)
 bash "$scripts/run_daily.sh" "$1"
