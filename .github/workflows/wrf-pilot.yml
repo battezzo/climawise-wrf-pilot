@@ -162,8 +162,8 @@ jobs:
           PY
           fi
           bash SCRIPTS/fetch_build_inputs.sh
-      - name: Testar saída horária no Paraná 00Z de 17/12
-        if: env.CW_DOMAIN == 'sul-parana-3km' && env.ICON_CYCLE == '2026121700'
+      - name: Gerar cartas horárias no Paraná 00Z
+        if: env.CW_DOMAIN == 'sul-parana-3km' && (env.ICON_CYCLE == '2026121700' || env.ICON_CYCLE >= '2026121900')
         shell: bash
         run: |
           set -euo pipefail
