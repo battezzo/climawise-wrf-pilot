@@ -132,7 +132,36 @@ jobs:
             GEOG/SUL_PARANA_3KM
           key: wrf-pilot-ubuntu24-x64-v2-${{ env.CW_DOMAIN }}-${{ hashFiles('SCRIPTS/install_dependencies.sh', 'SCRIPTS/install_wrf.sh', 'SCRIPTS/fetch_build_inputs.sh', 'SCRIPTS/wrf_domains.py', 'SCRIPTS/extract_geog.py', 'SCRIPTS/configure_domain.py') }}
       - name: Buscar fontes do WRF e dados geográficos oficiais
-        run: bash SCRIPTS/fetch_build_inputs.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          geo="$(python3 -B SCRIPTS/wrf_domains.py "$CW_DOMAIN" geography_directory)"
+          cached="GEOG/$geo/orogwd_10m"
+          archive="GEOG/orogwd_10m.tar.bz2"
+          if [[ -s "GEOG/$geo/ready.txt" && ! -s "$archive" ]]; then
+            python3 - "$cached" "$archive" <<'PY'
+          import os, re, sys, tarfile
+          from pathlib import Path
+          root, target = map(Path, sys.argv[1:])
+          fields = ("con", "oa1", "oa2", "oa3", "oa4", "ol1", "ol2", "ol3", "ol4", "var")
+          pattern = re.compile(r"^\d+-\d+\.\d+-\d+$")
+          for field in fields:
+              index = root / field / "index"
+              tiles = [p for p in (root / field).glob("*") if pattern.fullmatch(p.name) and p.is_file() and p.stat().st_size > 0]
+              if not index.is_file() or index.stat().st_size == 0 or not tiles:
+                  print(f"Cache orográfico incompleto em {field}; mantendo download oficial.")
+                  sys.exit(0)
+          temp = target.with_suffix(target.suffix + ".part")
+          with tarfile.open(temp, "w:bz2") as out:
+              out.add(root, arcname="orogwd_10m")
+          with tarfile.open(temp, "r:bz2") as src:
+              for field in fields:
+                  assert src.getmember(f"orogwd_10m/{field}/index").size > 0
+          os.replace(temp, target)
+          print("Arquivo orográfico restaurado do recorte oficial validado.")
+          PY
+          fi
+          bash SCRIPTS/fetch_build_inputs.sh
       - name: Testar saída horária no Paraná 00Z de 17/12
         if: env.CW_DOMAIN == 'sul-parana-3km' && env.ICON_CYCLE == '2026121700'
         shell: bash
