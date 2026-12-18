@@ -50,7 +50,7 @@ jobs:
           start = now + d.timedelta(hours=9)
           end = start + d.timedelta(hours=12)
           base = 'climawise-results/sul-parana-3km/12h/'+cycle+'/'
-          step = 1 if cycle == '2026121700' else 2
+          step = 1 if cycle == '2026121700' or cycle >= '2026121900' else 2
           with zipfile.ZipFile(name) as z:
               assert z.testzip() is None
               m=json.loads(z.read(base+'manifest.json'))
