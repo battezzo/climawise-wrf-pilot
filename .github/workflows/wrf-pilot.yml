@@ -1,8 +1,6 @@
 name: Piloto ClimaWise WRF 3 km
 
 on:
-  schedule:
-    - cron: '40 7 * * *' # 04:40 de Brasília; o GitHub pode atrasar a fila
   workflow_dispatch:
     inputs:
       icon_cycle:
@@ -25,27 +23,28 @@ permissions:
   contents: read
 
 concurrency:
-  group: wrf-pilot
+  group: wrf-rs-isolado-20261221-12z
   cancel-in-progress: false
 
 jobs:
   forecast:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/qa/wrf-rs-20261221-12z' && inputs.icon_cycle == '2026122112' && inputs.forecast_profile == 'sul-12h'
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      CW_DOMAIN: ${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'sul-parana-12h') && 'sul-parana-3km' || (inputs.forecast_profile == 'sul-oeste-pr-12h' && 'sul-oeste-pr-3km' || (inputs.forecast_profile == 'sul-12h' && 'sul-completo-3km' || 'sp-sul-mg-3km')) }}
-      CW_FORECAST_HOURS: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '12' || '3' }}"
-      CW_SINGLE_FRAME: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '0' || '1' }}"
-      CW_ICON_START_LEAD: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '9' || '3' }}"
+      CW_DOMAIN: "sul-rs-3km"
+      CW_FORECAST_HOURS: "12"
+      CW_SINGLE_FRAME: "0"
+      CW_ICON_START_LEAD: "3"
       CW_MPI_RANKS: "4"
       WRF_BUILD_JOBS: "4"
       OPENBLAS_NUM_THREADS: "1"
-      ICON_CYCLE: ${{ inputs.icon_cycle }}
+      ICON_CYCLE: "2026122112"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Preparar grade Sul e saídas de duas em duas horas
+      - name: Preparar grade do Rio Grande do Sul e saídas horárias
         if: startsWith(env.CW_DOMAIN, 'sul-')
         shell: bash
         run: |
@@ -61,23 +60,11 @@ jobs:
               path.write_text(source.replace(before, after), encoding='utf-8')
 
           edit('wrf_domains.py', 'DOMAINS = {', '''DOMAINS = {
-              'sul-parana-3km': Domain(
-                  3000, 281, 221, -24.65, -51.50, (-22.0, -27.0),
-                  (-58, -45, -30, -19), (-60, -43, -32, -17), 'SUL_PARANA_3KM',
-              ),
-              'sul-completo-3km': Domain(
-                  3000, 337, 445, -28.10, -52.70, (-24.0, -33.0),
-                  (-61, -44, -36, -19), (-63, -42, -38, -17), 'SUL_COMPLETO_3KM',
-              ),
-              'sul-oeste-pr-3km': Domain(
-                  3000, 325, 397, -28.75, -52.88, (-24.0, -33.0),
-                  (-61, -44, -36, -20), (-63, -42, -38, -18), 'SUL_OESTE_PR_3KM',
+              'sul-rs-3km': Domain(
+                  3000, 319, 301, -30.25, -53.35, (-28.0, -33.0),
+                  (-60, -46, -37, -24), (-62, -44, -39, -22), 'SUL_RS_3KM',
               ),''')
-          edit('configure_domain.py', 'history_interval=args.benchmark_minutes or 60',
-               'history_interval=args.benchmark_minutes or 120')
           edit('configure_domain.py', 'restart_interval = 360,', 'restart_interval = 1440,')
-          edit('run_daily.sh', 'range(int((end-start).total_seconds()/3600)+1)',
-               'range(0, int((end-start).total_seconds()/3600)+1, 2)')
           edit('run_wrf.sh', 'do cp "$file" "$CW_RESULTS/OUTPUT/',
                'do mv -T -- "$file" "$CW_RESULTS/OUTPUT/')
           PY
@@ -129,7 +116,7 @@ jobs:
             GEOG/SP_SUL_MG_3KM
             GEOG/SUL_COMPLETO_3KM
             GEOG/SUL_OESTE_PR_3KM
-            GEOG/SUL_PARANA_3KM
+            GEOG/SUL_RS_3KM
           key: wrf-pilot-ubuntu24-x64-v2-${{ env.CW_DOMAIN }}-${{ hashFiles('SCRIPTS/install_dependencies.sh', 'SCRIPTS/install_wrf.sh', 'SCRIPTS/fetch_build_inputs.sh', 'SCRIPTS/wrf_domains.py', 'SCRIPTS/extract_geog.py', 'SCRIPTS/configure_domain.py') }}
       - name: Buscar fontes do WRF e dados geográficos oficiais
         shell: bash
@@ -162,74 +149,87 @@ jobs:
           PY
           fi
           bash SCRIPTS/fetch_build_inputs.sh
-      - name: Gerar cartas horárias no Paraná 00Z
-        if: env.CW_DOMAIN == 'sul-parana-3km' && (env.ICON_CYCLE == '2026121700' || env.ICON_CYCLE >= '2026121900')
+      - name: Executar e medir a rodada
+        run: bash SCRIPTS/measure_pilot.sh "$ICON_CYCLE"
+      - name: Validar 13 cartas e proteger pacote
         shell: bash
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-
-          def edit(file, before, after):
-              path = Path('SCRIPTS') / file
-              source = path.read_text()
-              if source.count(before) != 1:
-                  raise RuntimeError(f'Contexto inesperado em {file}: {before!r}')
-              path.write_text(source.replace(before, after), encoding='utf-8')
-
-          edit('configure_domain.py', 'history_interval=args.benchmark_minutes or 120',
-               'history_interval=args.benchmark_minutes or 60')
-          edit('run_daily.sh', 'range(0, int((end-start).total_seconds()/3600)+1, 2)',
-               'range(int((end-start).total_seconds()/3600)+1)')
-          PY
-      - name: Executar e medir a rodada
-        run: bash SCRIPTS/measure_pilot.sh "$ICON_CYCLE"
-      - name: Guardar cartas e métricas
-        uses: actions/upload-artifact@v4
-        with:
-          name: climawise-wrf-3km-${{ env.ICON_CYCLE }}
-          path: |
-            ${{ env.CW_PUBLISH_ROOT }}/${{ env.CW_DOMAIN }}/${{ env.CW_FORECAST_HOURS }}h/*/IMAGENS/*.png
-            ${{ env.CW_PUBLISH_ROOT }}/${{ env.CW_DOMAIN }}/${{ env.CW_FORECAST_HOURS }}h/*/manifest.json
-            ${{ runner.temp }}/wrf-pilot-metrics.txt
-          if-no-files-found: error
-          retention-days: 5
-      - name: Preparar sondagens regionais criptografadas
-        id: soundings
-        continue-on-error: true
-        if: ${{ success() && env.CW_DOMAIN == 'sul-parana-3km' && env.CW_FORECAST_HOURS == '12' && github.ref == 'refs/heads/main' && env.ICON_CYCLE >= '2026121900' && endsWith(env.ICON_CYCLE, '00') }}
-        run: |
-          set -euo pipefail
           umask 077
-          export OPENBLAS_NUM_THREADS=1
-          private="$(mktemp -d "$RUNNER_TEMP/wrf-soundings.XXXXXXXX")"
+          private="$(mktemp -d "$RUNNER_TEMP/wrf-rs-output.XXXXXXXX")"
           trap 'rm -rf -- "$private"' EXIT
-          cp SCRIPTS/sounding-recipient-public.pem "$private/recipient.pem"
-          openssl x509 -in "$private/recipient.pem" -noout -checkend 86400
-          python3 -m venv "$private/venv"
-          "$private/venv/bin/pip" install --only-binary=:all: 'numpy==1.26.4' 'scipy==1.13.1' 'netCDF4==1.7.2' 'metpy==1.7.1' 'pint==0.24.4' 'pandas==2.2.3' 'xarray==2024.11.0' 'matplotlib==3.9.4'
-          "$private/venv/bin/pip" check
-          "$private/venv/bin/python" -c 'import numpy, scipy, netCDF4, metpy'
-          mkdir -p "$RUNNER_TEMP/soundings-encrypted"
-          "$private/venv/bin/python" SCRIPTS/export_municipal_soundings.py \
-            --root "$CW_PUBLISH_ROOT/$CW_DOMAIN/12h/$ICON_CYCLE" \
-            --cycle "$ICON_CYCLE" --recipient-cert "$private/recipient.pem" \
-            --output "$RUNNER_TEMP/soundings-encrypted/WRF-soundings-$ICON_CYCLE.cms"
-          test -s "$RUNNER_TEMP/soundings-encrypted/WRF-soundings-$ICON_CYCLE.cms"
-          echo "ciphertext_ready=true" >> "$GITHUB_OUTPUT"
-      - name: Guardar exclusivamente sondagens criptografadas
-        if: ${{ steps.soundings.outputs.ciphertext_ready == 'true' }}
-        continue-on-error: true
+          cat > "$private/recipient.pem" <<'CW_RS_CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIELTCCApWgAwIBAgIUf6qp9gqfenDtWdE+g1xJGelDEIgwDQYJKoZIhvcNAQEL
+          BQAwJjEkMCIGA1UEAwwbQ2xpbWFXaXNlLVdSRi1SUy0yMDI2MTIyMTEyMB4XDTI2
+          MTIyMTE5MDMyMFoXDTI2MTIyNDE5MDMyMFowJjEkMCIGA1UEAwwbQ2xpbWFXaXNl
+          LVdSRi1SUy0yMDI2MTIyMTEyMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKC
+          AYEArKDk2Nd+2QPhD3QwYGfGGX9cTzdzzmLF8jKTJSTY6Vim+Xy0acknv81t4NK6
+          mVJjiyeFQjNxW0jLdV/xmKry5IIqPyseM+X80+GMC3sk0i5qhrebfDVFeePOhV5r
+          Mfe5i6LBsudXtoDMfK+N657m/W3Y3vtNoFGccFMDbxG8lN1zysZEw9qHEqStZIQn
+          XEiw92OJ2sG8VhbYQdle0mEGiEoP92m3aF80OHV1AOFd7lTY9QePCGcxADdfgKu2
+          dHhjKQqA/Qwcx3RkXnGiVHjD5OaHzoPJOwyJgAZqQvQdCXg/ze1FGTEJJiGDnLkm
+          xsG1yWKRMmELunKhlU5StT9dfMJCh/4Hwt9NbjaXx6WrqyqnSuXVIcwHrz+opMLZ
+          pr64Asy5gCxxG32uAkJtfB1ZCYqcb/rhPjkbto6d2xwULe033EmFDZTCxnIMnATm
+          JG64ZfVso9yHmHjMFjIVuCS8SWzJv0ceMGXkMG0/TY3pFUG2hSHKRvamPOWe+Mav
+          kJnDAgMBAAGjUzBRMB0GA1UdDgQWBBTybkLBV6SNv/xEC0ptfjkWgMpsljAfBgNV
+          HSMEGDAWgBTybkLBV6SNv/xEC0ptfjkWgMpsljAPBgNVHRMBAf8EBTADAQH/MA0G
+          CSqGSIb3DQEBCwUAA4IBgQBOpPAZdsIOAf7dfCeljlzq0t8MPh1FkzYn3oqCYAyI
+          t1XYK249peNxykKEhA5+IBOzUGtHpXNAvTs6VIZ8TZVJsex9m2camQ6SJ96GHNGf
+          Y7NL0i6BvXjweIxJqcFfLId6rKZJDNMddhKnFRaaQx7BBJjVhJNYKsvrrpxMuYcv
+          fvp64ctH+oCFfq9h7DmD9JSgZpR5hp0L0lzIpUQyg5XGm3ClhI2W+/FBTSGWCyru
+          wCS5kMmsaCyFJltowm2PQ5TSY6Wo4V3XUzTeNSC+mzEUYgNceV4uHfg/4ZC+HCKZ
+          wlfBf9CdXPLxwotm23h9l7KJkJctgqZtZC5LT5QrGhew6MUQZpj92eA0CWISvONA
+          HYmYaBDWMMhKzqQJ9DkrYdQHqm4LBAZY2JtPt8G9YQF/nxOoJgvoacNjzgXZg94t
+          uaMLbwG1A0/4dYRWeY2qVV1Oqr8lsjCyyFINf4SY9rVapU0mvBil6OcMz9G0+WBS
+          nypi0z4OJAj/ZzuXyIE+/k8=
+          -----END CERTIFICATE-----
+          CW_RS_CERT
+          cat > "$private/package.py" <<'CW_RS_PY'
+          import json, sys, math, zipfile, struct, re
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          root, out = map(Path, sys.argv[1:])
+          cycle = datetime(2026,12,21,12,tzinfo=timezone.utc)
+          start = cycle + timedelta(hours=3)
+          end = start + timedelta(hours=12)
+          fmt = lambda x: datetime.fromisoformat(x)
+          manifest = root / 'manifest.json'
+          m = json.loads(manifest.read_text())
+          assert m['domain'] == 'sul-rs-3km' and m['gridMeters'] == 3000
+          assert fmt(m['iconRunUtc']) == cycle and fmt(m['wrfStartUtc']) == start and fmt(m['wrfEndUtc']) == end
+          assert len(m['frames']) == 13
+          imgs = []
+          for i, f in enumerate(m['frames']):
+              expected = start + timedelta(hours=i)
+              name = f"IMAGENS/ClimaWise_WRF_3000m_{expected:%Y%m%d_%H%M}UTC.png"
+              assert f['image'] == name and fmt(f['validUtc']) == expected and math.isfinite(f['maxDbz'])
+              p = root / name
+              assert p.is_file() and not p.is_symlink()
+              with p.open('rb') as src:
+                  h = src.read(24)
+                  assert h[:16] == b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'
+                  w, y = struct.unpack('>II',h[16:24])
+                  assert w >= 1000 and y >= 1000
+              imgs.append((name,p))
+          assert set((root/'IMAGENS').glob('*.png')) == {p for _,p in imgs}
+          with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_DEFLATED) as z:
+              z.write(manifest, 'manifest.json')
+              for name,p in imgs:
+                  z.write(p,name)
+          with zipfile.ZipFile(out) as z:
+              assert z.testzip() is None and len(z.namelist()) == 14
+          CW_RS_PY
+          python3 -B "$private/package.py" "$CW_PUBLISH_ROOT/$CW_DOMAIN/12h/$ICON_CYCLE" "$private/cartas.zip"
+          openssl cms -encrypt -binary -aes-256-cbc -outform DER -in "$private/cartas.zip" -out "$RUNNER_TEMP/wrf-rs-2026122112.cms" "$private/recipient.pem"
+          test -s "$RUNNER_TEMP/wrf-rs-2026122112.cms"
+      - name: Guardar somente pacote criptografado
         uses: actions/upload-artifact@v4
         with:
-          name: climawise-wrf-sondagens-criptografadas-${{ env.ICON_CYCLE }}
-          path: ${{ runner.temp }}/soundings-encrypted/WRF-soundings-${{ env.ICON_CYCLE }}.cms
+          name: climawise-wrf-rs-12z-qa-2026122112
+          path: ${{ runner.temp }}/wrf-rs-2026122112.cms
           if-no-files-found: error
-          retention-days: 5
-      - name: Diagnóstico privado de sondagens (não afeta mapas)
-        if: ${{ always() && steps.soundings.outcome == 'failure' }}
-        run: echo "::warning::Sondagens não atualizadas. Cartas de refletividade preservadas."
-
+          retention-days: 2
       - name: Mostrar diagnóstico
         if: failure()
         run: |
@@ -238,3 +238,4 @@ jobs:
             echo "----- $(basename "$log") -----"
             tail -n 18 "$log"
           done
+
