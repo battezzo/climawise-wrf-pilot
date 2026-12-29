@@ -30,6 +30,10 @@ concurrency:
 
 jobs:
   forecast:
+    outputs:
+      aws_ciphertext_ready: ${{ steps.soundings.outputs.aws_ciphertext_ready }}
+      aws_cycle: ${{ steps.soundings.outputs.aws_cycle }}
+      aws_artifact_id: ${{ steps.upload_aws_cms.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -198,6 +202,11 @@ jobs:
         id: soundings
         continue-on-error: true
         if: ${{ success() && env.CW_DOMAIN == 'sul-parana-3km' && env.CW_FORECAST_HOURS == '12' && github.ref == 'refs/heads/main' && env.ICON_CYCLE >= '2026121900' && endsWith(env.ICON_CYCLE, '00') }}
+        env:
+          CW_S3_BUCKET: ${{ secrets.CW_AWS_SOUNDING_BUCKET }}
+          CW_S3_ROLE_ARN: ${{ secrets.CW_AWS_SOUNDING_ROLE_ARN }}
+          CW_AWS_SOUNDING_RECIPIENT_PEM: ${{ secrets.CW_AWS_SOUNDING_RECIPIENT_PEM }}
+          CW_AWS_SOUNDING_ENABLED: ${{ vars.CW_AWS_SOUNDING_ENABLED }}
         run: |
           set -euo pipefail
           umask 077
@@ -206,6 +215,17 @@ jobs:
           trap 'rm -rf -- "$private"' EXIT
           cp SCRIPTS/sounding-recipient-public.pem "$private/recipient.pem"
           openssl x509 -in "$private/recipient.pem" -noout -checkend 86400
+          aws_args=()
+          if [[ "${CW_AWS_SOUNDING_ENABLED:-}" == true && -n "${CW_S3_BUCKET:-}" && -n "${CW_S3_ROLE_ARN:-}" && -n "${CW_AWS_SOUNDING_RECIPIENT_PEM:-}" ]]; then
+            printf '%s\n' "$CW_AWS_SOUNDING_RECIPIENT_PEM" > "$private/aws.pem"
+            if openssl x509 -in "$private/aws.pem" -noout -checkend 86400; then
+              aws_args=(--aws-recipient-cert "$private/aws.pem" --aws-output "$RUNNER_TEMP/soundings-aws-encrypted/WRF-soundings-$ICON_CYCLE.cms")
+            else
+              echo "::warning::Destinatário AWS inválido; mantendo original."
+            fi
+          else
+            echo "::warning::Destinatário AWS ausente; mantendo original."
+          fi
           python3 -m venv "$private/venv"
           "$private/venv/bin/pip" install --only-binary=:all: 'numpy==1.26.4' 'scipy==1.13.1' 'netCDF4==1.7.2' 'metpy==1.7.1' 'pint==0.24.4' 'pandas==2.2.3' 'xarray==2024.11.0' 'matplotlib==3.9.4'
           "$private/venv/bin/pip" check
@@ -213,10 +233,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/soundings-encrypted"
           "$private/venv/bin/python" SCRIPTS/export_municipal_soundings.py \
             --root "$CW_PUBLISH_ROOT/$CW_DOMAIN/12h/$ICON_CYCLE" \
-            --cycle "$ICON_CYCLE" --recipient-cert "$private/recipient.pem" \
+            --cycle "$ICON_CYCLE" --recipient-cert "$private/recipient.pem" "${aws_args[@]}" \
             --output "$RUNNER_TEMP/soundings-encrypted/WRF-soundings-$ICON_CYCLE.cms"
           test -s "$RUNNER_TEMP/soundings-encrypted/WRF-soundings-$ICON_CYCLE.cms"
           echo "ciphertext_ready=true" >> "$GITHUB_OUTPUT"
+          if test -s "$RUNNER_TEMP/soundings-aws-encrypted/WRF-soundings-$ICON_CYCLE.cms"; then
+            echo "aws_ciphertext_ready=true" >> "$GITHUB_OUTPUT"
+            echo "aws_cycle=$ICON_CYCLE" >> "$GITHUB_OUTPUT"
+          fi
       - name: Guardar exclusivamente sondagens criptografadas
         if: ${{ steps.soundings.outputs.ciphertext_ready == 'true' }}
         continue-on-error: true
@@ -224,6 +248,16 @@ jobs:
         with:
           name: climawise-wrf-sondagens-criptografadas-${{ env.ICON_CYCLE }}
           path: ${{ runner.temp }}/soundings-encrypted/WRF-soundings-${{ env.ICON_CYCLE }}.cms
+          if-no-files-found: error
+          retention-days: 5
+      - name: Guardar exclusivamente sondagens cifradas para AWS
+        id: upload_aws_cms
+        if: ${{ steps.soundings.outputs.aws_ciphertext_ready == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: climawise-wrf-sondagens-aws-criptografadas-${{ env.ICON_CYCLE }}
+          path: ${{ runner.temp }}/soundings-aws-encrypted/WRF-soundings-${{ env.ICON_CYCLE }}.cms
           if-no-files-found: error
           retention-days: 5
       - name: Diagnóstico privado de sondagens (não afeta mapas)
@@ -238,3 +272,101 @@ jobs:
             echo "----- $(basename "$log") -----"
             tail -n 18 "$log"
           done
+
+  deliver_sondagens_aws:
+    name: Entregar CMS privado pr (sem recalcular WRF)
+    needs: forecast
+    if: ${{ needs.forecast.result == 'success' && needs.forecast.outputs.aws_ciphertext_ready == 'true' && needs.forecast.outputs.aws_artifact_id != '' && vars.CW_AWS_SOUNDING_ENABLED == 'true' && github.repository == 'battezzo/climawise-wrf-pilot' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      CW_S3_BUCKET: ${{ secrets.CW_AWS_SOUNDING_BUCKET }}
+      CW_S3_ROLE_ARN: ${{ secrets.CW_AWS_SOUNDING_ROLE_ARN }}
+      CW_CYCLE: ${{ needs.forecast.outputs.aws_cycle }}
+      CW_ARTIFACT_ID: ${{ needs.forecast.outputs.aws_artifact_id }}
+      AWS_PAGER: ''
+      AWS_MAX_ATTEMPTS: '1'
+    steps:
+      - name: Conferir configuração, origem e chave da rodada
+        id: validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == 'battezzo/climawise-wrf-pilot' && "$GITHUB_REF" == 'refs/heads/main' ]]
+          [[ "$GITHUB_WORKFLOW_REF" == 'battezzo/climawise-wrf-pilot/.github/workflows/wrf-pilot.yml@refs/heads/main' ]]
+          [[ "$CW_CYCLE" =~ ^[0-9]{8}00$ && "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ && "$CW_ARTIFACT_ID" =~ ^[0-9]+$ && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$CW_S3_BUCKET" =~ ^climawise-sondagens-inbox-[a-z0-9-]+$ ]]
+          [[ "$CW_S3_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/ClimaWiseSondagensGitHubPR$ ]]
+          printf '::add-mask::%s\n' "${BASH_REMATCH[1]}"
+          echo "account=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+      - name: Baixar somente artefato CMS desta execução
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.forecast.outputs.aws_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/cw-aws-encrypted-source
+      - name: Empacotar exatamente um CMS e calcular SHA256 local S3
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PYCODE'
+          import os, pathlib, re, zipfile, hashlib, base64, json
+          cycle=os.environ['CW_CYCLE']; root=pathlib.Path(os.environ['RUNNER_TEMP'])/'cw-aws-encrypted-source'
+          wanted='WRF-soundings-'+cycle+'.cms'
+          items=list(root.iterdir())
+          if len(items)!=1 or items[0].name!=wanted or items[0].is_symlink() or not items[0].is_file():
+              raise SystemExit('Unexpected artifact member; refusing S3 upload')
+          cms=items[0].read_bytes()
+          if not (50_000<=len(cms)<=20_000_000):
+              raise SystemExit('Unexpected CMS size; refusing S3 upload')
+          out=pathlib.Path(os.environ['RUNNER_TEMP'])/'cw-aws-upload.zip'
+          # Deterministic wrapper; this ZIP is local S3 packaging, NOT GitHub API artifact ZIP.
+          with zipfile.ZipFile(out,'x',compression=zipfile.ZIP_STORED) as z:
+              z.writestr(zipfile.ZipInfo(wanted,date_time=(1980,1,1,0,0,0)),cms)
+          out.chmod(0o600)
+          with zipfile.ZipFile(out) as z:
+              assert z.namelist()==[wanted] and z.testzip() is None and z.read(wanted)==cms
+          h=hashlib.sha256(out.read_bytes())
+          meta={'schema':'cw-sounding-s3-v1','region':'pr','domain':'sul-parana-3km','cycle':cycle,
+                'repo':os.environ['GITHUB_REPOSITORY'],'ref':os.environ['GITHUB_REF'],
+                'run':os.environ['GITHUB_RUN_ID'],'attempt':os.environ['GITHUB_RUN_ATTEMPT'],
+                'commit':os.environ['GITHUB_SHA'],'workflow-ref':os.environ['GITHUB_WORKFLOW_REF'],
+                'artifact-id':os.environ['CW_ARTIFACT_ID'],'sha256':h.hexdigest(),
+                'cms-sha256':hashlib.sha256(cms).hexdigest(),'zip-source':'s3-local-packaging-1cms-v1'}
+          p=out.with_suffix('.meta.json');p.write_text(json.dumps(meta,separators=(',',':')));p.chmod(0o600)
+          out.with_suffix('.sha.b64').write_text(base64.b64encode(h.digest()).decode())
+          print('S3 local ZIP SHA256',h.hexdigest(),'bytes',out.stat().st_size)
+          PYCODE
+          # Fail closed if runner AWS CLI does not support conditional writes/checksum.
+          aws s3api put-object --generate-cli-skeleton input | python3 -c 'import json,sys; d=json.load(sys.stdin); assert all(k in d for k in ("IfNoneMatch","ChecksumSHA256","ExpectedBucketOwner","ServerSideEncryption"))'
+      - name: Assumir role temporária AWS via OIDC
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708
+        with:
+          role-to-assume: ${{ secrets.CW_AWS_SOUNDING_ROLE_ARN }}
+          aws-region: us-east-2
+          role-duration-seconds: 900
+          role-session-name: cw-${{ github.run_id }}-${{ github.run_attempt }}
+          allowed-account-ids: ${{ steps.validate.outputs.account }}
+          unset-current-credentials: true
+          mask-aws-account-id: true
+      - name: S3 PutObject exclusivo HTTPS/SSE-S3/SHA256 (não sobrescreve)
+        shell: bash
+        env:
+          CW_EXPECTED_OWNER: ${{ steps.validate.outputs.account }}
+        run: |
+          set -euo pipefail
+          p="$RUNNER_TEMP/cw-aws-upload.zip"
+          # A role só permite PutObject; não tentar ler/listar nem enfraquecer a condição.
+          # 412 (já existente) ou qualquer erro = falha fechada; lote anterior permanece.
+          aws --region us-east-2 --endpoint-url https://s3.us-east-2.amazonaws.com --cli-connect-timeout 10 --cli-read-timeout 30 s3api put-object \
+            --bucket "$CW_S3_BUCKET" --key "incoming/pr/$CW_CYCLE.zip" \
+            --body "$p" --content-type application/zip --server-side-encryption AES256 \
+            --if-none-match '*' --checksum-algorithm SHA256 --checksum-sha256 "$(cat "$RUNNER_TEMP/cw-aws-upload.sha.b64")" \
+            --metadata "file://$RUNNER_TEMP/cw-aws-upload.meta.json" --expected-bucket-owner "$CW_EXPECTED_OWNER" \
+            --query '{checksum:ChecksumSHA256,encrypted:ServerSideEncryption}' --output json

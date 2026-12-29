@@ -72,9 +72,28 @@ def read_frame(path,start,valid,places,grid=None,fixture=False):
    req(np.all(np.diff(dct['pressure'])<0) and np.all(np.diff(dct['height'])>0),'rounded profile invalid')
    dct.update(valid=fmt(valid),terrain=round(float(terrain[n]),2));profiles[r['id']]=dct
   return grid,profiles
+def aws_encrypt_copy(zipname,cert,output,tmp):
+ # Separate single-recipient CMS: unchanged original recipient and compatible legacy parser.
+ # AWS failure never removes/replaces the original artifact.
+ try:
+  req(cert.is_file() and not cert.is_symlink(),'invalid AWS public cert')
+  req(not output.exists() and not output.is_symlink(),'AWS artifact already exists')
+  subprocess.run(['openssl','x509','-in',str(cert),'-noout','-checkend','86400'],check=True,stdout=subprocess.DEVNULL)
+  cipher=Path(tmp)/'payload-aws.cms'
+  subprocess.run(['openssl','cms','-encrypt','-binary','-aes-256-gcm','-in',str(zipname),'-outform','DER','-out',str(cipher),'-recip',str(cert),'-keyopt','rsa_padding_mode:oaep','-keyopt','rsa_oaep_md:sha256'],check=True)
+  cipher.chmod(0o600)
+  output.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+  os.replace(cipher,output)
+  print('AWS ciphertext ready',output.stat().st_size,sha(output))
+  return True
+ except (ValueError,OSError,subprocess.CalledProcessError):
+  print('WARNING: AWS ciphertext unavailable; original recipient artifact preserved.')
+  return False
 def main():
- ap=argparse.ArgumentParser();ap.add_argument('--root',required=True,type=Path,help='cycle directory with OUTPUT');ap.add_argument('--cycle',required=True);ap.add_argument('--seats',default=P/'municipios-pr.json',type=Path);ap.add_argument('--output',required=True,type=Path);ap.add_argument('--recipient-cert',type=Path);ap.add_argument('--fixture',action='store_true');a=ap.parse_args()
+ ap=argparse.ArgumentParser();ap.add_argument('--root',required=True,type=Path,help='cycle directory with OUTPUT');ap.add_argument('--cycle',required=True);ap.add_argument('--seats',default=P/'municipios-pr.json',type=Path);ap.add_argument('--output',required=True,type=Path);ap.add_argument('--recipient-cert',type=Path);ap.add_argument('--aws-recipient-cert',type=Path);ap.add_argument('--aws-output',type=Path);ap.add_argument('--fixture',action='store_true');a=ap.parse_args()
  req(a.fixture or a.recipient_cert is not None,'recipient public certificate REQUIRED for real data')
+ req(bool(a.aws_recipient_cert)==bool(a.aws_output),'AWS certificate/output pair required')
+ req(not a.aws_output or (a.recipient_cert is not None and a.aws_output.name==a.output.name and a.aws_output.resolve()!=a.output.resolve()),'AWS output must be a distinct CMS with same basename')
  req(a.output.suffix==('.cms' if a.recipient_cert else '.zip'),'output extension must match format')
  init=datetime.strptime(a.cycle,'%Y%m%d%H').replace(tzinfo=timezone.utc);req(init.hour==0,'only ICON 00Z')
  start=init+timedelta(hours=9);hours=13
@@ -110,6 +129,9 @@ def main():
    cipher=Path(tmp)/'payload.cms'
    subprocess.run(['openssl','cms','-encrypt','-binary','-aes-256-gcm','-in',str(zipname),'-outform','DER','-out',str(cipher),'-recip',str(a.recipient_cert),'-keyopt','rsa_padding_mode:oaep','-keyopt','rsa_oaep_md:sha256'],check=True)
    os.chmod(cipher,0o600);os.replace(cipher,a.output)
+   if a.aws_output:
+    aws_encrypt_copy(zipname,a.aws_recipient_cert,a.aws_output,tmp)
   else:os.replace(zipname,a.output)
  print(json.dumps(dict(covered=len(covered),outside=399-len(covered),hours=hours,profiles=len(covered)*hours,compressedBytes=plaintext_size,encrypted=bool(a.recipient_cert),outputBytes=a.output.stat().st_size,sha256=sha(a.output),fixture=a.fixture)))
 if __name__=='__main__':main()
+
