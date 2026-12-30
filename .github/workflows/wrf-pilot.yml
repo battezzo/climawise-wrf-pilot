@@ -274,6 +274,9 @@ jobs:
           done
 
   deliver_sondagens_aws:
+    outputs:
+      accepted: ${{ steps.validated_put.outputs.accepted }}
+      cycle: ${{ steps.validated_put.outputs.cycle }}
     name: Entregar CMS privado pr (sem recalcular WRF)
     needs: forecast
     if: ${{ needs.forecast.result == 'success' && needs.forecast.outputs.aws_ciphertext_ready == 'true' && needs.forecast.outputs.aws_artifact_id != '' && vars.CW_AWS_SOUNDING_ENABLED == 'true' && github.repository == 'battezzo/climawise-wrf-pilot' && github.ref == 'refs/heads/main' }}
@@ -356,6 +359,7 @@ jobs:
           unset-current-credentials: true
           mask-aws-account-id: true
       - name: S3 PutObject exclusivo HTTPS/SSE-S3/SHA256 (não sobrescreve)
+        id: validated_put
         shell: bash
         env:
           CW_EXPECTED_OWNER: ${{ steps.validate.outputs.account }}
@@ -369,4 +373,118 @@ jobs:
             --body "$p" --content-type application/zip --server-side-encryption AES256 \
             --if-none-match '*' --checksum-algorithm SHA256 --checksum-sha256 "$(cat "$RUNNER_TEMP/cw-aws-upload.sha.b64")" \
             --metadata "file://$RUNNER_TEMP/cw-aws-upload.meta.json" --expected-bucket-owner "$CW_EXPECTED_OWNER" \
-            --query '{checksum:ChecksumSHA256,encrypted:ServerSideEncryption}' --output json
+            --query '{checksum:ChecksumSHA256,encrypted:ServerSideEncryption}' --output json > "$RUNNER_TEMP/cw-put-receipt.json"
+          python3 - <<'PY_ACCEPT'
+          import json, os, pathlib, re, base64, hashlib
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          result=json.loads((root/'cw-put-receipt.json').read_text())
+          expected=(root/'cw-aws-upload.sha.b64').read_text().strip()
+          meta=json.loads((root/'cw-aws-upload.meta.json').read_text())
+          cycle=os.environ['CW_CYCLE']
+          assert re.fullmatch(r'[0-9]{8}00',cycle) and meta['cycle']==cycle
+          assert meta['region']=='pr' and meta['repo']==os.environ['GITHUB_REPOSITORY']
+          assert expected==base64.b64encode(hashlib.sha256((root/'cw-aws-upload.zip').read_bytes()).digest()).decode()
+          assert result.get('checksum')==expected and result.get('encrypted')=='AES256'
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+              out.write('accepted=true\ncycle='+cycle+'\n')
+          print('Verified S3 response checksum and SSE-S3; eligible for optional wake.')
+          PY_ACCEPT
+
+  wake_sondagens_worker:
+    name: Acordar servidor privado PR após CMS confirmado (sem WRF)
+    needs: deliver_sondagens_aws
+    if: ${{ needs.deliver_sondagens_aws.result == 'success' && needs.deliver_sondagens_aws.outputs.accepted == 'true' && vars.CW_AWS_SOUNDING_WAKE_ENABLED == 'true' && vars.CW_AWS_SOUNDING_ENABLED == 'true' && github.repository == 'battezzo/climawise-wrf-pilot' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CW_CYCLE: ${{ needs.deliver_sondagens_aws.outputs.cycle }}
+      CW_S3_ROLE_ARN: ${{ secrets.CW_AWS_SOUNDING_ROLE_ARN }}
+      CW_START_ROLE_ARN: ${{ secrets.CW_AWS_WORKER_START_ROLE_ARN }}
+      CW_INSTANCE_ID: ${{ secrets.CW_AWS_WORKER_INSTANCE_ID }}
+      AWS_PAGER: ''
+      AWS_MAX_ATTEMPTS: '1'
+    steps:
+      - name: Conferir origem, rodada atual e papel de partida somente
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == 'battezzo/climawise-wrf-pilot' && "$GITHUB_REF" == 'refs/heads/main' ]]
+          [[ "$GITHUB_WORKFLOW_REF" == 'battezzo/climawise-wrf-pilot/.github/workflows/wrf-pilot.yml@refs/heads/main' ]]
+          [[ "$CW_CYCLE" == "$(date -u +%Y%m%d)00" ]]
+          [[ "$CW_INSTANCE_ID" =~ ^i-[a-f0-9]{17}$ ]]
+          [[ "$CW_S3_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/ClimaWiseSondagensGitHubPR$ ]]
+          account="${BASH_REMATCH[1]}"
+          [[ "$CW_START_ROLE_ARN" == "arn:aws:iam::$account:role/ClimaWiseSondagensStartPR" ]]
+          printf '::add-mask::%s\n' "$account"
+          echo "account=$account" >> "$GITHUB_OUTPUT"
+      - name: Assumir somente papel de partida EC2 por OIDC
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708
+        with:
+          role-to-assume: ${{ secrets.CW_AWS_WORKER_START_ROLE_ARN }}
+          aws-region: us-east-2
+          role-duration-seconds: 900
+          role-session-name: cw-wake-${{ github.run_id }}-${{ github.run_attempt }}
+          allowed-account-ids: ${{ steps.check.outputs.account }}
+          unset-current-credentials: true
+          mask-aws-account-id: true
+      - name: Solicitar partida única e confirmar janela de corrida
+        shell: bash
+        run: |
+          set -euo pipefail
+          # No DescribeInstances, Stop/Terminate, S3 read or IAM actions.
+          python3 - <<'PY_WAKE'
+          import json, os, re, subprocess, sys, time
+          instance=os.environ['CW_INSTANCE_ID']
+          assert re.fullmatch(r'i-[a-f0-9]{17}',instance)
+          cmd=['aws','--region','us-east-2','--endpoint-url','https://ec2.us-east-2.amazonaws.com','--cli-connect-timeout','10','--cli-read-timeout','15','ec2','start-instances','--instance-ids',instance,'--output','json']
+          deadline=time.monotonic()+185
+          running_since=None
+          while time.monotonic()<deadline:
+              left=deadline-time.monotonic()
+              try:
+                  p=subprocess.run(cmd,capture_output=True,text=True,timeout=max(1,min(20,left)))
+              except subprocess.TimeoutExpired:
+                  print('Wake API timed out; bounded retry.')
+                  time.sleep(min(15,max(0,deadline-time.monotonic())))
+                  continue
+              if p.returncode:
+                  # Never print raw CLI error text/account/instance ID. Retry only lifecycle/temporary failures.
+                  errors=('IncorrectInstanceState','RequestLimitExceeded','ServiceUnavailable','InternalError','RequestTimeout','Throttling')
+                  if not any(re.search(r'\b'+re.escape(e)+r'\b',p.stderr) for e in errors):
+                      raise SystemExit('Wake refused; do not extend permissions or retry unknown error.')
+                  running_since=None
+                  print('Wake not ready; retryable state, no pickup claimed.')
+                  time.sleep(min(15,max(0,deadline-time.monotonic())))
+                  continue
+              d=json.loads(p.stdout)
+              records=d.get('StartingInstances',[])
+              if len(records)!=1 or records[0].get('InstanceId')!=instance:
+                  raise SystemExit('Unexpected EC2 response; stop.')
+              x=records[0]
+              cur=x.get('CurrentState',{}).get('Name')
+              prev=x.get('PreviousState',{}).get('Name')
+              if cur in ('pending','running') and prev=='stopped':
+                  print('WAKE_REQUESTED_FRESH_BOOT_NOT_PICKUP_VERIFIED')
+                  sys.exit(0)
+              if cur in ('pending','running'):
+                  # Already on: overlap with worker's final poll/stop and repeat to catch stopping race.
+                  # If worker is still alive after 120s, an accepted start request does not prove pickup.
+                  if running_since is None:
+                      running_since=time.monotonic()
+                  elif time.monotonic()-running_since>=120:
+                      print('::warning::WAKE_ALREADY_ACTIVE_NOT_PICKUP_VERIFIED; use authenticated receipt or narrow follow-up.')
+                      sys.exit(0)
+                  time.sleep(min(30,max(0,deadline-time.monotonic())))
+                  continue
+              if cur in ('stopping','stopped'):
+                  running_since=None
+                  time.sleep(min(15,max(0,deadline-time.monotonic())))
+                  continue
+              raise SystemExit('Unexpected/terminal EC2 instance state; no retry.')
+          raise SystemExit('Wake deadline reached; encrypted source preserved; pickup pending.')
+          PY_WAKE
