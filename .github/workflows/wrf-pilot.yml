@@ -273,6 +273,148 @@ jobs:
             tail -n 18 "$log"
           done
 
+      - name: Teste privado de parâmetros WRF (31/12 00Z)
+        id: experimental_params_3112
+        if: ${{ success() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.actor == 'battezzo')) && github.ref == 'refs/heads/main' && github.repository == 'battezzo/climawise-wrf-pilot' && env.ICON_CYCLE == '2026123100' && env.CW_DOMAIN == 'sul-parana-3km' }}
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export OPENBLAS_NUM_THREADS=1
+          private="$(mktemp -d "$RUNNER_TEMP/cw-wrf-params.XXXXXXXX")"
+          trap 'rm -rf -- "$private"' EXIT
+          [[ "$(openssl x509 -in SCRIPTS/sounding-recipient-public.pem -noout -fingerprint -sha256 | cut -d= -f2)" == '53:30:F1:E5:8E:2B:69:5A:4E:41:58:CA:7F:6E:70:68:15:9F:C4:D4:5D:B8:84:A3:E7:D1:5B:AE:22:55:AC:F5' ]]
+          openssl x509 -in SCRIPTS/sounding-recipient-public.pem -noout -checkend 86400
+          cat > "$private/extract.py" <<'PY_PARAMS'
+          #!/usr/bin/env python3
+          """Private WRF 00Z postprocessing candidate. No forecast reruns or networking."""
+          import argparse, json, hashlib, os
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          import numpy as np
+          from netCDF4 import Dataset
+
+          DOMAINS = {"sul-parana-3km": (220,280), "sp-sul-mg-3km": (136,172)}
+          def field(nc, name, shape, accepted, optional=False):
+              if name not in nc.variables:
+                  if optional: return None
+                  raise ValueError(f"campo ausente: {name}")
+              v=nc.variables[name]
+              if str(getattr(v,"units","")).strip() not in accepted:
+                  raise ValueError(f"unidade não validada para {name}: {getattr(v,'units',None)}")
+              a=np.ma.asarray(v[0],dtype=np.float64).filled(np.nan)
+              if (shape is not None and a.shape != shape) or not np.isfinite(a).all():
+                  raise ValueError(f"dimensão/valores inválidos: {name}")
+              return a
+
+          def read_cycle(root,cycle,domain,*,fixture=False):
+              init=datetime.strptime(cycle,"%Y%m%d%H").replace(tzinfo=timezone.utc)
+              if init.hour!=0: raise ValueError("somente ciclo diário 00Z")
+              times=[init+timedelta(hours=x) for x in range(9,22)]
+              files=sorted((root/"OUTPUT").glob("wrfout_d01_*.nc"))
+              if len(files)!=13: raise ValueError("esperados 13 NetCDF completos")
+              shp=DOMAINS[domain] if not fixture else None
+              rain=[]; wind=[]; temp=[]; refl=[]; wmax=[]; uh=[]
+              lat0=lon0=None
+              input_meta=[]
+              for p,t in zip(files,times):
+                  with Dataset(p) as nc:
+                      if float(nc.DX)!=3000 or float(nc.DY)!=3000: raise ValueError("grade não é 3 km")
+                      if len(nc.dimensions["Time"])!=1: raise ValueError("quadro inválido")
+                      stamp=nc.variables["Times"][0].tobytes().decode().strip()
+                      if stamp!=t.strftime("%Y-%m-%d_%H:%M:%S") or str(nc.SIMULATION_START_DATE)!=times[0].strftime("%Y-%m-%d_%H:%M:%S"): raise ValueError("horário/ciclo divergente")
+                      lat=field(nc,"XLAT",shp,{"degree_north","degrees_north","degree","degrees"})
+                      lon=field(nc,"XLONG",lat.shape,{"degree_east","degrees_east","degree","degrees"})
+                      if lat0 is None:lat0,lon0=lat,lon
+                      elif not (np.array_equal(lat,lat0) and np.array_equal(lon,lon0)):raise ValueError("grade alterada entre quadros")
+                      if not fixture:
+                          if domain=="sul-parana-3km" and not (-26<lat.mean()<-23 and -53<lon.mean()<-50): raise ValueError("domínio PR incompatível")
+                          if domain=="sp-sul-mg-3km" and not (-23<lat.mean()<-21 and -48<lon.mean()<-45):raise ValueError("domínio MG incompatível")
+                      shp=lat.shape
+                      rc=field(nc,"RAINC",shp,{"mm"}); rn=field(nc,"RAINNC",shp,{"mm"})
+                      rs=field(nc,"RAINSH",shp,{"mm"},optional=True)
+                      total=rc+rn+(rs if rs is not None else 0)
+                      if np.any(total<0):raise ValueError("chuva acumulada negativa")
+                      # Bucket counters imply reset: reject instead of fabricating accumulations.
+                      for b in ("I_RAINC","I_RAINNC","I_RAINSH"):
+                          if b in nc.variables and np.any(nc.variables[b][0]!=0):raise ValueError("contador bucket não tratado")
+                      rain.append(total)
+                      u=field(nc,"U10",shp,{"m s-1","m/s"}); v=field(nc,"V10",shp,{"m s-1","m/s"})
+                      wind.append(np.hypot(u,v)*3.6)
+                      t2=field(nc,"T2",shp,{"K"})
+                      if np.any((t2<170)|(t2>350)):raise ValueError("T2 fora de faixa física")
+                      temp.append(t2-273.15)
+                      r=field(nc,"REFL_10CM",None,{"dBZ","dbz"})
+                      if r.ndim!=3 or r.shape[1:]!=shp:raise ValueError("REFL_10CM dimensão incorreta")
+                      refl.append(r.max(axis=0))
+                      # Native maxima are for completed history intervals: skip initial state.
+                      if len(rain)>1:
+                          wm=field(nc,"WSPD10MAX",shp,{"m s-1","m/s"},optional=True)
+                          if wm is not None and np.any(wm<0):raise ValueError("vento máximo negativo")
+                          wmax.append(None if wm is None else wm*3.6)
+                          uh.append(field(nc,"UP_HELI_MAX",shp,{"m2 s-2","m^2 s^-2","m2/s2"},optional=True))
+                  input_meta.append({"file":p.name,"valid":t.isoformat(),"bytes":p.stat().st_size})
+              rain=np.stack(rain)
+              d=np.diff(rain,axis=0)
+              if np.any(d < -1e-4):raise ValueError("reset/queda da chuva acumulada")
+              out={"rain_total":np.maximum(rain[-1]-rain[0],0),"rain_hourly":np.maximum(d,0),"wind_hourly":np.stack(wind),"wind_max_sampled":np.max(wind,axis=0),"temp_hourly":np.stack(temp),"temp_max_sampled":np.max(temp,axis=0),"temp_min_sampled":np.min(temp,axis=0),"refl_max_sampled":np.max(refl,axis=0)}
+              native={}
+              for key,seq in (("wind_max_native",wmax),("uh_max_native",uh)):
+                  n=sum(x is not None for x in seq)
+                  native[key]={"intervals_available":n,"intervals_required":12,"available":n==12}
+                  if n==12: out[key]=np.maximum.reduce(seq)
+              if "wind_max_native" in out:out["wind_max_native"]=np.maximum(out["wind_max_native"],out["wind_max_sampled"])
+              meta={"schema":"cw-wrf-params-candidate-v1","fixture":fixture,"forecast":not fixture,"domain":domain,"grid_m":3000,"cycle":cycle,"start_utc":times[0].isoformat(),"end_utc":times[-1].isoformat(),"sample_times":[t.isoformat() for t in times],"inputs":input_meta,"native":native,"notes":["max_sampled = máximo/mínimo dos 13 horários, não extremo contínuo","wind_max_native = máximo WRF a 10 m, não rajada medida","uh_max_native = diagnóstico nativo de helicidade de corrente ascendente 2–5 km, não previsão de tornado","rain_total = acumulado final menos inicial, 12h"]}
+              return out,lat0,lon0,meta
+
+          def main():
+              p=argparse.ArgumentParser();p.add_argument("--root",type=Path,required=True);p.add_argument("--cycle",required=True);p.add_argument("--domain",choices=DOMAINS,required=True);p.add_argument("--out",type=Path,required=True)
+              a=p.parse_args()
+              root=a.root.resolve(); out=a.out.resolve()
+              if out==root or root in out.parents:raise ValueError("saída candidata deve ficar fora da rodada original")
+              if out.exists():raise FileExistsError("não sobrescrever")
+              fields,lat,lon,meta=read_cycle(root,a.cycle,a.domain)
+              stage=out.with_name(out.name+".part")
+              stage.mkdir(parents=True,exist_ok=False)
+              np.savez_compressed(stage/"fields.npz",lat=lat,lon=lon,**fields)
+              meta["fields"]={k:{"shape":list(v.shape),"min":float(v.min()),"max":float(v.max())} for k,v in fields.items()}
+              meta["sha256"]=hashlib.sha256((stage/"fields.npz").read_bytes()).hexdigest()
+              (stage/"manifest.json").write_text(json.dumps(meta,ensure_ascii=False,indent=2))
+              os.rename(stage,out)
+          if __name__=="__main__":main()
+          PY_PARAMS
+          timeout 70 /usr/bin/python3 "$private/extract.py" --root "$CW_PUBLISH_ROOT/$CW_DOMAIN/12h/$ICON_CYCLE" --cycle "$ICON_CYCLE" --domain "$CW_DOMAIN" --out "$private/products"
+          python3 - "$private" <<'PY_PACK'
+          import sys, zipfile, hashlib, json
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          m=json.loads((p/'products/manifest.json').read_text())
+          assert m['forecast'] is True and m['fixture'] is False
+          assert m['cycle']=='2026123100' and len(m['inputs'])==13
+          assert m['sha256']==hashlib.sha256((p/'products/fields.npz').read_bytes()).hexdigest()
+          with zipfile.ZipFile(p/'products.zip','x',compression=zipfile.ZIP_STORED) as z:
+              for name in ('fields.npz','manifest.json'): z.write(p/'products'/name,name)
+          assert 0<(p/'products.zip').stat().st_size<=67108864
+          PY_PACK
+          mkdir -p "$RUNNER_TEMP/wrf-params-encrypted"
+          out="$RUNNER_TEMP/wrf-params-encrypted/WRF-params-pr-$ICON_CYCLE.cms"
+          openssl cms -encrypt -binary -aes-256-gcm -in "$private/products.zip" -outform DER -out "$out.part" -recip SCRIPTS/sounding-recipient-public.pem -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          test -s "$out.part"
+          mv "$out.part" "$out"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Guardar somente parâmetros experimentais cifrados
+        if: ${{ steps.experimental_params_3112.outputs.ready == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: climawise-wrf-params-pr-encrypted-${{ env.ICON_CYCLE }}
+          path: ${{ runner.temp }}/wrf-params-encrypted/WRF-params-pr-${{ env.ICON_CYCLE }}.cms
+          if-no-files-found: error
+          retention-days: 2
+
   deliver_sondagens_aws:
     outputs:
       accepted: ${{ steps.validated_put.outputs.accepted }}
