@@ -1,8 +1,6 @@
 name: Piloto ClimaWise WRF 3 km
 
 on:
-  schedule:
-    - cron: '40 7 * * *' # 04:40 de Brasília; o GitHub pode atrasar a fila
   workflow_dispatch:
     inputs:
       icon_cycle:
@@ -25,22 +23,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: wrf-pilot
+  group: wrf-pilot-night-20261231
   cancel-in-progress: false
 
 jobs:
   forecast:
-    outputs:
-      aws_ciphertext_ready: ${{ steps.soundings.outputs.aws_ciphertext_ready }}
-      aws_cycle: ${{ steps.soundings.outputs.aws_cycle }}
-      aws_artifact_id: ${{ steps.upload_aws_cms.outputs.artifact-id }}
+    if: ${{ github.repository == 'battezzo/climawise-wrf-pilot' && github.ref == 'refs/heads/qa/parana-night-20261231' && github.event_name == 'workflow_dispatch' && github.actor == 'battezzo' && inputs.icon_cycle == '2026123100' && inputs.forecast_profile == 'sul-parana-12h' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      CW_DOMAIN: ${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'sul-parana-12h') && 'sul-parana-3km' || (inputs.forecast_profile == 'sul-oeste-pr-12h' && 'sul-oeste-pr-3km' || (inputs.forecast_profile == 'sul-12h' && 'sul-completo-3km' || 'sp-sul-mg-3km')) }}
-      CW_FORECAST_HOURS: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '12' || '3' }}"
-      CW_SINGLE_FRAME: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '0' || '1' }}"
-      CW_ICON_START_LEAD: "${{ (github.event_name == 'schedule' || inputs.forecast_profile == 'diario-12h' || startsWith(inputs.forecast_profile, 'sul-')) && '9' || '3' }}"
+      CW_DOMAIN: sul-parana-3km
+      CW_FORECAST_HOURS: "15"
+      CW_SINGLE_FRAME: "0"
+      CW_ICON_START_LEAD: "18"
       CW_MPI_RANKS: "4"
       WRF_BUILD_JOBS: "4"
       OPENBLAS_NUM_THREADS: "1"
@@ -82,6 +77,8 @@ jobs:
           edit('configure_domain.py', 'restart_interval = 360,', 'restart_interval = 1440,')
           edit('run_daily.sh', 'range(int((end-start).total_seconds()/3600)+1)',
                'range(0, int((end-start).total_seconds()/3600)+1, 2)')
+          edit('run_daily.sh', '^(3|9)$', '^(18)$')
+          edit('run_daily.sh', 'if [[ $forecast_hours != 15 ]]; then publish_root="$publish_root/${forecast_hours}h"; fi', 'publish_root="$publish_root/${forecast_hours}h"')
           edit('run_wrf.sh', 'do cp "$file" "$CW_RESULTS/OUTPUT/',
                'do mv -T -- "$file" "$CW_RESULTS/OUTPUT/')
           PY
@@ -188,445 +185,76 @@ jobs:
           PY
       - name: Executar e medir a rodada
         run: bash SCRIPTS/measure_pilot.sh "$ICON_CYCLE"
-      - name: Guardar cartas e métricas
-        uses: actions/upload-artifact@v4
-        with:
-          name: climawise-wrf-3km-${{ env.ICON_CYCLE }}
-          path: |
-            ${{ env.CW_PUBLISH_ROOT }}/${{ env.CW_DOMAIN }}/${{ env.CW_FORECAST_HOURS }}h/*/IMAGENS/*.png
-            ${{ env.CW_PUBLISH_ROOT }}/${{ env.CW_DOMAIN }}/${{ env.CW_FORECAST_HOURS }}h/*/manifest.json
-            ${{ runner.temp }}/wrf-pilot-metrics.txt
-          if-no-files-found: error
-          retention-days: 5
-      - name: Preparar sondagens regionais criptografadas
-        id: soundings
-        continue-on-error: true
-        if: ${{ success() && env.CW_DOMAIN == 'sul-parana-3km' && env.CW_FORECAST_HOURS == '12' && github.ref == 'refs/heads/main' && env.ICON_CYCLE >= '2026121900' && endsWith(env.ICON_CYCLE, '00') }}
-        env:
-          CW_S3_BUCKET: ${{ secrets.CW_AWS_SOUNDING_BUCKET }}
-          CW_S3_ROLE_ARN: ${{ secrets.CW_AWS_SOUNDING_ROLE_ARN }}
-          CW_AWS_SOUNDING_RECIPIENT_PEM: ${{ secrets.CW_AWS_SOUNDING_RECIPIENT_PEM }}
-          CW_AWS_SOUNDING_ENABLED: ${{ vars.CW_AWS_SOUNDING_ENABLED }}
-        run: |
-          set -euo pipefail
-          umask 077
-          export OPENBLAS_NUM_THREADS=1
-          private="$(mktemp -d "$RUNNER_TEMP/wrf-soundings.XXXXXXXX")"
-          trap 'rm -rf -- "$private"' EXIT
-          cp SCRIPTS/sounding-recipient-public.pem "$private/recipient.pem"
-          openssl x509 -in "$private/recipient.pem" -noout -checkend 86400
-          aws_args=()
-          if [[ "${CW_AWS_SOUNDING_ENABLED:-}" == true && -n "${CW_S3_BUCKET:-}" && -n "${CW_S3_ROLE_ARN:-}" && -n "${CW_AWS_SOUNDING_RECIPIENT_PEM:-}" ]]; then
-            printf '%s\n' "$CW_AWS_SOUNDING_RECIPIENT_PEM" > "$private/aws.pem"
-            if openssl x509 -in "$private/aws.pem" -noout -checkend 86400; then
-              aws_args=(--aws-recipient-cert "$private/aws.pem" --aws-output "$RUNNER_TEMP/soundings-aws-encrypted/WRF-soundings-$ICON_CYCLE.cms")
-            else
-              echo "::warning::Destinatário AWS inválido; mantendo original."
-            fi
-          else
-            echo "::warning::Destinatário AWS ausente; mantendo original."
-          fi
-          python3 -m venv "$private/venv"
-          "$private/venv/bin/pip" install --only-binary=:all: 'numpy==1.26.4' 'scipy==1.13.1' 'netCDF4==1.7.2' 'metpy==1.7.1' 'pint==0.24.4' 'pandas==2.2.3' 'xarray==2024.11.0' 'matplotlib==3.9.4'
-          "$private/venv/bin/pip" check
-          "$private/venv/bin/python" -c 'import numpy, scipy, netCDF4, metpy'
-          mkdir -p "$RUNNER_TEMP/soundings-encrypted"
-          "$private/venv/bin/python" SCRIPTS/export_municipal_soundings.py \
-            --root "$CW_PUBLISH_ROOT/$CW_DOMAIN/12h/$ICON_CYCLE" \
-            --cycle "$ICON_CYCLE" --recipient-cert "$private/recipient.pem" "${aws_args[@]}" \
-            --output "$RUNNER_TEMP/soundings-encrypted/WRF-soundings-$ICON_CYCLE.cms"
-          test -s "$RUNNER_TEMP/soundings-encrypted/WRF-soundings-$ICON_CYCLE.cms"
-          echo "ciphertext_ready=true" >> "$GITHUB_OUTPUT"
-          if test -s "$RUNNER_TEMP/soundings-aws-encrypted/WRF-soundings-$ICON_CYCLE.cms"; then
-            echo "aws_ciphertext_ready=true" >> "$GITHUB_OUTPUT"
-            echo "aws_cycle=$ICON_CYCLE" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Guardar exclusivamente sondagens criptografadas
-        if: ${{ steps.soundings.outputs.ciphertext_ready == 'true' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: climawise-wrf-sondagens-criptografadas-${{ env.ICON_CYCLE }}
-          path: ${{ runner.temp }}/soundings-encrypted/WRF-soundings-${{ env.ICON_CYCLE }}.cms
-          if-no-files-found: error
-          retention-days: 5
-      - name: Guardar exclusivamente sondagens cifradas para AWS
-        id: upload_aws_cms
-        if: ${{ steps.soundings.outputs.aws_ciphertext_ready == 'true' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: climawise-wrf-sondagens-aws-criptografadas-${{ env.ICON_CYCLE }}
-          path: ${{ runner.temp }}/soundings-aws-encrypted/WRF-soundings-${{ env.ICON_CYCLE }}.cms
-          if-no-files-found: error
-          retention-days: 5
-      - name: Diagnóstico privado de sondagens (não afeta mapas)
-        if: ${{ always() && steps.soundings.outcome == 'failure' }}
-        run: echo "::warning::Sondagens não atualizadas. Cartas de refletividade preservadas."
-
-      - name: Mostrar diagnóstico
-        if: failure()
-        run: |
-          shopt -s nullglob
-          for log in "$CW_INSTALL_ROOT"/logs/*compile.log "$CW_INSTALL_ROOT"/runs/*/logs/*.log; do
-            echo "----- $(basename "$log") -----"
-            tail -n 18 "$log"
-          done
-
-      - name: Teste privado de parâmetros WRF (31/12 00Z)
-        id: experimental_params_3112
-        if: ${{ success() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.actor == 'battezzo')) && github.ref == 'refs/heads/main' && github.repository == 'battezzo/climawise-wrf-pilot' && env.ICON_CYCLE == '2026123100' && env.CW_DOMAIN == 'sul-parana-3km' }}
-        continue-on-error: true
-        timeout-minutes: 3
+      - name: Validar treze cartas noturnas e cifrar teste privado
         shell: bash
         run: |
           set -euo pipefail
           umask 077
-          export OPENBLAS_NUM_THREADS=1
-          private="$(mktemp -d "$RUNNER_TEMP/cw-wrf-params.XXXXXXXX")"
+          private="$(mktemp -d "$RUNNER_TEMP/wrf-night.XXXXXXXX")"
           trap 'rm -rf -- "$private"' EXIT
+          cat > "$private/review.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEOTCCAqGgAwIBAgIUZZPDgNrvfEgxgnzAgLDOvgz0A34wDQYJKoZIhvcNAQEL
+          BQAwLDEqMCgGA1UEAwwhQ2xpbWFXaXNlIFdSRiBOaWdodCBUZXN0IDIwMjYxMjMx
+          MB4XDTI2MTIzMTE0MzQwMVoXDTI3MDEwNzE0MzQwMVowLDEqMCgGA1UEAwwhQ2xp
+          bWFXaXNlIFdSRiBOaWdodCBUZXN0IDIwMjYxMjMxMIIBojANBgkqhkiG9w0BAQEF
+          AAOCAY8AMIIBigKCAYEAqlxyeLgykaPYn5rS9634vflh42VA2SKsbEgGkXdMPu3v
+          3C+2wOPuorgi0M6CBTIscebIZMPzGfGRhYy4RET+GOquu+I1h03aRDnbAdZgZvv+
+          g11ht7qLrUfyq49vAwaJy1aR5/HHs8gnnWBWjlCows0AEB4CEvVeH0fJ7rUtmMUm
+          XqEz1i9lUO3L6GKEOmAp3aaftQ+D6sKNpB87ZzeMenGe3KSU4o+JCGhz3F5deWc2
+          oPhc4MUDZqMNeDQa2m+Q1NUa4OhkW1dUNS4dXHdluxFp35ebSz+QDJWarfco243M
+          AmyW1b46O+trv6BiKiDtdtcWepvkmvu0S8iEVq07N741V/SgCVNc9zYbUvaeOUj8
+          jErflRxtESHqL29/iqdLn49wtBrcaIA6rQRSKrix9u8KWCEWNVJ7NoAh+kE12NNz
+          XENVjBJ4aa9bDTciHSXZfMVv8ymWfwFI90Vn4SGIAyamPZZLNbSUKNsdKxc1uhyz
+          VB7a9+TcpDI4LoZ2NRD9AgMBAAGjUzBRMB0GA1UdDgQWBBS5xlTR+KblITIywFKJ
+          CEb+JYSm+DAfBgNVHSMEGDAWgBS5xlTR+KblITIywFKJCEb+JYSm+DAPBgNVHRMB
+          Af8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBgQBhNJ3wubqGmoHhYHqznkX+SVXP
+          QATuSB3k2rHBYSqiweX+IjWOYj6nFmOW78uLQDbdUGDPwJVLw+E63asgD7evhtVs
+          5CudvJZWYU5MEanY8lbL/eLV6ouwjMAWjzAS7HMhXxqh6EQJWltAunlvRDmWEuTw
+          CmH7X4KPid7dp0e+AFjXo3VwKWnT4HUF/ab3/N6u2SnknX3rZYdqKvWkL7pcPri/
+          fObbQ1gSLRW5WLmeb+TO2epXQhsuAERFGrOvCGWup339TJjICWB1VFtUiA4blUQD
+          5aBwVA5SgP2Gg3x0xJ2ksr07QHu2ow8W7aXCLbkdX5XNrs7LM+7i3w0ShctwwZnG
+          csE1Rwt+0AGdG+B11EMKfGRrLlDEb8hRdGf4xHM7Z9UBHa0vwlsDEIXs8+sXslq/
+          pP7lX7Ne6OQGCwRDsO8kTQzW5Zlxu2f2PlTL2z+T992AaCBeFk1xpGYccCkWEmNE
+          r2tdL1rtr8WaO2NKi0y1YfAOVbfLU3d+K/8kZqg=
+          -----END CERTIFICATE-----
+          CERT
+          openssl x509 -in "$private/review.pem" -noout -checkend 86400
+          [[ "$(openssl x509 -in "$private/review.pem" -noout -fingerprint -sha256 | cut -d= -f2)" == 'C3:A4:BF:E7:9E:E4:0E:9A:37:9C:94:12:86:33:5C:6A:F3:52:D1:0F:DE:66:19:50:64:55:EA:30:9F:8E:B3:0D' ]]
           [[ "$(openssl x509 -in SCRIPTS/sounding-recipient-public.pem -noout -fingerprint -sha256 | cut -d= -f2)" == '53:30:F1:E5:8E:2B:69:5A:4E:41:58:CA:7F:6E:70:68:15:9F:C4:D4:5D:B8:84:A3:E7:D1:5B:AE:22:55:AC:F5' ]]
-          openssl x509 -in SCRIPTS/sounding-recipient-public.pem -noout -checkend 86400
-          cat > "$private/extract.py" <<'PY_PARAMS'
-          #!/usr/bin/env python3
-          """Private WRF 00Z postprocessing candidate. No forecast reruns or networking."""
-          import argparse, json, hashlib, os
-          from datetime import datetime, timedelta, timezone
-          from pathlib import Path
-          import numpy as np
-          from netCDF4 import Dataset
-
-          DOMAINS = {"sul-parana-3km": (220,280), "sp-sul-mg-3km": (136,172)}
-          def field(nc, name, shape, accepted, optional=False):
-              if name not in nc.variables:
-                  if optional: return None
-                  raise ValueError(f"campo ausente: {name}")
-              v=nc.variables[name]
-              if str(getattr(v,"units","")).strip() not in accepted:
-                  raise ValueError(f"unidade não validada para {name}: {getattr(v,'units',None)}")
-              a=np.ma.asarray(v[0],dtype=np.float64).filled(np.nan)
-              if (shape is not None and a.shape != shape) or not np.isfinite(a).all():
-                  raise ValueError(f"dimensão/valores inválidos: {name}")
-              return a
-
-          def read_cycle(root,cycle,domain,*,fixture=False):
-              init=datetime.strptime(cycle,"%Y%m%d%H").replace(tzinfo=timezone.utc)
-              if init.hour!=0: raise ValueError("somente ciclo diário 00Z")
-              times=[init+timedelta(hours=x) for x in range(9,22)]
-              files=sorted((root/"OUTPUT").glob("wrfout_d01_*.nc"))
-              if len(files)!=13: raise ValueError("esperados 13 NetCDF completos")
-              shp=DOMAINS[domain] if not fixture else None
-              rain=[]; wind=[]; temp=[]; refl=[]; wmax=[]; uh=[]
-              lat0=lon0=None
-              input_meta=[]
-              for p,t in zip(files,times):
-                  with Dataset(p) as nc:
-                      if float(nc.DX)!=3000 or float(nc.DY)!=3000: raise ValueError("grade não é 3 km")
-                      if len(nc.dimensions["Time"])!=1: raise ValueError("quadro inválido")
-                      stamp=nc.variables["Times"][0].tobytes().decode().strip()
-                      if stamp!=t.strftime("%Y-%m-%d_%H:%M:%S") or str(nc.SIMULATION_START_DATE)!=times[0].strftime("%Y-%m-%d_%H:%M:%S"): raise ValueError("horário/ciclo divergente")
-                      lat=field(nc,"XLAT",shp,{"degree_north","degrees_north","degree","degrees"})
-                      lon=field(nc,"XLONG",lat.shape,{"degree_east","degrees_east","degree","degrees"})
-                      if lat0 is None:lat0,lon0=lat,lon
-                      elif not (np.array_equal(lat,lat0) and np.array_equal(lon,lon0)):raise ValueError("grade alterada entre quadros")
-                      if not fixture:
-                          if domain=="sul-parana-3km" and not (-26<lat.mean()<-23 and -53<lon.mean()<-50): raise ValueError("domínio PR incompatível")
-                          if domain=="sp-sul-mg-3km" and not (-23<lat.mean()<-21 and -48<lon.mean()<-45):raise ValueError("domínio MG incompatível")
-                      shp=lat.shape
-                      rc=field(nc,"RAINC",shp,{"mm"}); rn=field(nc,"RAINNC",shp,{"mm"})
-                      rs=field(nc,"RAINSH",shp,{"mm"},optional=True)
-                      total=rc+rn+(rs if rs is not None else 0)
-                      if np.any(total<0):raise ValueError("chuva acumulada negativa")
-                      # Bucket counters imply reset: reject instead of fabricating accumulations.
-                      for b in ("I_RAINC","I_RAINNC","I_RAINSH"):
-                          if b in nc.variables and np.any(nc.variables[b][0]!=0):raise ValueError("contador bucket não tratado")
-                      rain.append(total)
-                      u=field(nc,"U10",shp,{"m s-1","m/s"}); v=field(nc,"V10",shp,{"m s-1","m/s"})
-                      wind.append(np.hypot(u,v)*3.6)
-                      t2=field(nc,"T2",shp,{"K"})
-                      if np.any((t2<170)|(t2>350)):raise ValueError("T2 fora de faixa física")
-                      temp.append(t2-273.15)
-                      r=field(nc,"REFL_10CM",None,{"dBZ","dbz"})
-                      if r.ndim!=3 or r.shape[1:]!=shp:raise ValueError("REFL_10CM dimensão incorreta")
-                      refl.append(r.max(axis=0))
-                      # Native maxima are for completed history intervals: skip initial state.
-                      if len(rain)>1:
-                          wm=field(nc,"WSPD10MAX",shp,{"m s-1","m/s"},optional=True)
-                          if wm is not None and np.any(wm<0):raise ValueError("vento máximo negativo")
-                          wmax.append(None if wm is None else wm*3.6)
-                          uh.append(field(nc,"UP_HELI_MAX",shp,{"m2 s-2","m^2 s^-2","m2/s2"},optional=True))
-                  input_meta.append({"file":p.name,"valid":t.isoformat(),"bytes":p.stat().st_size})
-              rain=np.stack(rain)
-              d=np.diff(rain,axis=0)
-              if np.any(d < -1e-4):raise ValueError("reset/queda da chuva acumulada")
-              out={"rain_total":np.maximum(rain[-1]-rain[0],0),"rain_hourly":np.maximum(d,0),"wind_hourly":np.stack(wind),"wind_max_sampled":np.max(wind,axis=0),"temp_hourly":np.stack(temp),"temp_max_sampled":np.max(temp,axis=0),"temp_min_sampled":np.min(temp,axis=0),"refl_max_sampled":np.max(refl,axis=0)}
-              native={}
-              for key,seq in (("wind_max_native",wmax),("uh_max_native",uh)):
-                  n=sum(x is not None for x in seq)
-                  native[key]={"intervals_available":n,"intervals_required":12,"available":n==12}
-                  if n==12: out[key]=np.maximum.reduce(seq)
-              if "wind_max_native" in out:out["wind_max_native"]=np.maximum(out["wind_max_native"],out["wind_max_sampled"])
-              meta={"schema":"cw-wrf-params-candidate-v1","fixture":fixture,"forecast":not fixture,"domain":domain,"grid_m":3000,"cycle":cycle,"start_utc":times[0].isoformat(),"end_utc":times[-1].isoformat(),"sample_times":[t.isoformat() for t in times],"inputs":input_meta,"native":native,"notes":["max_sampled = máximo/mínimo dos 13 horários, não extremo contínuo","wind_max_native = máximo WRF a 10 m, não rajada medida","uh_max_native = diagnóstico nativo de helicidade de corrente ascendente 2–5 km, não previsão de tornado","rain_total = acumulado final menos inicial, 12h"]}
-              return out,lat0,lon0,meta
-
-          def main():
-              p=argparse.ArgumentParser();p.add_argument("--root",type=Path,required=True);p.add_argument("--cycle",required=True);p.add_argument("--domain",choices=DOMAINS,required=True);p.add_argument("--out",type=Path,required=True)
-              a=p.parse_args()
-              root=a.root.resolve(); out=a.out.resolve()
-              if out==root or root in out.parents:raise ValueError("saída candidata deve ficar fora da rodada original")
-              if out.exists():raise FileExistsError("não sobrescrever")
-              fields,lat,lon,meta=read_cycle(root,a.cycle,a.domain)
-              stage=out.with_name(out.name+".part")
-              stage.mkdir(parents=True,exist_ok=False)
-              np.savez_compressed(stage/"fields.npz",lat=lat,lon=lon,**fields)
-              meta["fields"]={k:{"shape":list(v.shape),"min":float(v.min()),"max":float(v.max())} for k,v in fields.items()}
-              meta["sha256"]=hashlib.sha256((stage/"fields.npz").read_bytes()).hexdigest()
-              (stage/"manifest.json").write_text(json.dumps(meta,ensure_ascii=False,indent=2))
-              os.rename(stage,out)
-          if __name__=="__main__":main()
-          PY_PARAMS
-          timeout 70 /usr/bin/python3 "$private/extract.py" --root "$CW_PUBLISH_ROOT/$CW_DOMAIN/12h/$ICON_CYCLE" --cycle "$ICON_CYCLE" --domain "$CW_DOMAIN" --out "$private/products"
-          python3 - "$private" <<'PY_PACK'
-          import sys, zipfile, hashlib, json
-          from pathlib import Path
-          p=Path(sys.argv[1])
-          m=json.loads((p/'products/manifest.json').read_text())
-          assert m['forecast'] is True and m['fixture'] is False
-          assert m['cycle']=='2026123100' and len(m['inputs'])==13
-          assert m['sha256']==hashlib.sha256((p/'products/fields.npz').read_bytes()).hexdigest()
-          with zipfile.ZipFile(p/'products.zip','x',compression=zipfile.ZIP_STORED) as z:
-              for name in ('fields.npz','manifest.json'): z.write(p/'products'/name,name)
-          assert 0<(p/'products.zip').stat().st_size<=67108864
-          PY_PACK
-          mkdir -p "$RUNNER_TEMP/wrf-params-encrypted"
-          out="$RUNNER_TEMP/wrf-params-encrypted/WRF-params-pr-$ICON_CYCLE.cms"
-          openssl cms -encrypt -binary -aes-256-gcm -in "$private/products.zip" -outform DER -out "$out.part" -recip SCRIPTS/sounding-recipient-public.pem -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
-          test -s "$out.part"
-          mv "$out.part" "$out"
-          echo "ready=true" >> "$GITHUB_OUTPUT"
-      - name: Guardar somente parâmetros experimentais cifrados
-        if: ${{ steps.experimental_params_3112.outputs.ready == 'true' }}
-        continue-on-error: true
-        timeout-minutes: 2
+          python3 - "$private" <<'PY'
+          import datetime as d, hashlib, json, math, os, pathlib, struct, sys, zipfile
+          p=pathlib.Path(sys.argv[1]); root=pathlib.Path(os.environ['CW_PUBLISH_ROOT'])/'sul-parana-3km'/'15h'/'2026123100'
+          m=json.loads((root/'manifest.json').read_text())
+          z=d.timezone.utc
+          init=d.datetime(2026,12,31,0,tzinfo=z); start=init+d.timedelta(hours=18); end=start+d.timedelta(hours=15)
+          assert (m['source'],m['domain'],m['gridMeters'],m['iconRunUtc'],m['wrfStartUtc'],m['wrfEndUtc'])==('WRF ClimaWise / ICON Global DWD','sul-parana-3km',3000,init.isoformat(),start.isoformat(),end.isoformat())
+          assert len(m['frames'])==16
+          chosen=[]; hashes=set()
+          for i,f in enumerate(m['frames']):
+              t=start+d.timedelta(hours=i)
+              path='IMAGENS/ClimaWise_WRF_3000m_'+t.strftime('%Y%m%d_%H%M')+'UTC.png'
+              assert f['validUtc']==t.isoformat() and f['image']==path and math.isfinite(f['maxDbz'])
+              b=(root/path).read_bytes()
+              assert b.startswith(bytes.fromhex('89504e470d0a1a0a')) and struct.unpack('>II',b[16:24])==(1600,1476)
+              h=hashlib.sha256(b).hexdigest()
+              assert h not in hashes; hashes.add(h)
+              if i>=3: chosen.append((dict(f,sha256=h),b))
+          assert len(chosen)==13 and chosen[0][0]['validUtc']=='2026-12-31T21:00:00+00:00' and chosen[-1][0]['validUtc']=='2027-01-01T09:00:00+00:00'
+          out=dict(m,frames=[f for f,b in chosen],experiment='night-20261231',forecast=True,fixture=False,warmupHours=3)
+          with zipfile.ZipFile(p/'cards.zip','x',compression=zipfile.ZIP_STORED) as a:
+              a.writestr('manifest.json',json.dumps(out,ensure_ascii=False,indent=2))
+              for f,b in chosen: a.writestr(f['image'],b)
+          with zipfile.ZipFile(p/'cards.zip') as a: assert len(a.namelist())==14 and a.testzip() is None
+          print('Validated 13 experimental WRF forecast maps; no publication.')
+          PY
+          mkdir -p "$RUNNER_TEMP/night-encrypted"
+          openssl cms -encrypt -binary -aes-256-gcm -in "$private/cards.zip" -outform DER -out "$RUNNER_TEMP/night-encrypted/WRF-night-2026123100.cms" -recip "$private/review.pem" -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256 -recip SCRIPTS/sounding-recipient-public.pem -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          test -s "$RUNNER_TEMP/night-encrypted/WRF-night-2026123100.cms"
+      - name: Guardar exclusivamente cartas experimentais cifradas
         uses: actions/upload-artifact@v4
         with:
-          name: climawise-wrf-params-pr-encrypted-${{ env.ICON_CYCLE }}
-          path: ${{ runner.temp }}/wrf-params-encrypted/WRF-params-pr-${{ env.ICON_CYCLE }}.cms
+          name: climawise-wrf-night-pr-encrypted-2026123100
+          path: ${{ runner.temp }}/night-encrypted/WRF-night-2026123100.cms
           if-no-files-found: error
           retention-days: 2
-
-  deliver_sondagens_aws:
-    outputs:
-      accepted: ${{ steps.validated_put.outputs.accepted }}
-      cycle: ${{ steps.validated_put.outputs.cycle }}
-    name: Entregar CMS privado pr (sem recalcular WRF)
-    needs: forecast
-    if: ${{ needs.forecast.result == 'success' && needs.forecast.outputs.aws_ciphertext_ready == 'true' && needs.forecast.outputs.aws_artifact_id != '' && vars.CW_AWS_SOUNDING_ENABLED == 'true' && github.repository == 'battezzo/climawise-wrf-pilot' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    continue-on-error: true
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    env:
-      CW_S3_BUCKET: ${{ secrets.CW_AWS_SOUNDING_BUCKET }}
-      CW_S3_ROLE_ARN: ${{ secrets.CW_AWS_SOUNDING_ROLE_ARN }}
-      CW_CYCLE: ${{ needs.forecast.outputs.aws_cycle }}
-      CW_ARTIFACT_ID: ${{ needs.forecast.outputs.aws_artifact_id }}
-      AWS_PAGER: ''
-      AWS_MAX_ATTEMPTS: '1'
-    steps:
-      - name: Conferir configuração, origem e chave da rodada
-        id: validate
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_REPOSITORY" == 'battezzo/climawise-wrf-pilot' && "$GITHUB_REF" == 'refs/heads/main' ]]
-          [[ "$GITHUB_WORKFLOW_REF" == 'battezzo/climawise-wrf-pilot/.github/workflows/wrf-pilot.yml@refs/heads/main' ]]
-          [[ "$CW_CYCLE" =~ ^[0-9]{8}00$ && "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ && "$CW_ARTIFACT_ID" =~ ^[0-9]+$ && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
-          [[ "$CW_S3_BUCKET" =~ ^climawise-sondagens-inbox-[a-z0-9-]+$ ]]
-          [[ "$CW_S3_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/ClimaWiseSondagensGitHubPR$ ]]
-          printf '::add-mask::%s\n' "${BASH_REMATCH[1]}"
-          echo "account=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
-      - name: Baixar somente artefato CMS desta execução
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          artifact-ids: ${{ needs.forecast.outputs.aws_artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/cw-aws-encrypted-source
-      - name: Empacotar exatamente um CMS e calcular SHA256 local S3
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          python3 - <<'PYCODE'
-          import os, pathlib, re, zipfile, hashlib, base64, json
-          cycle=os.environ['CW_CYCLE']; root=pathlib.Path(os.environ['RUNNER_TEMP'])/'cw-aws-encrypted-source'
-          wanted='WRF-soundings-'+cycle+'.cms'
-          items=list(root.iterdir())
-          if len(items)!=1 or items[0].name!=wanted or items[0].is_symlink() or not items[0].is_file():
-              raise SystemExit('Unexpected artifact member; refusing S3 upload')
-          cms=items[0].read_bytes()
-          if not (50_000<=len(cms)<=20_000_000):
-              raise SystemExit('Unexpected CMS size; refusing S3 upload')
-          out=pathlib.Path(os.environ['RUNNER_TEMP'])/'cw-aws-upload.zip'
-          # Deterministic wrapper; this ZIP is local S3 packaging, NOT GitHub API artifact ZIP.
-          with zipfile.ZipFile(out,'x',compression=zipfile.ZIP_STORED) as z:
-              z.writestr(zipfile.ZipInfo(wanted,date_time=(1980,1,1,0,0,0)),cms)
-          out.chmod(0o600)
-          with zipfile.ZipFile(out) as z:
-              assert z.namelist()==[wanted] and z.testzip() is None and z.read(wanted)==cms
-          h=hashlib.sha256(out.read_bytes())
-          meta={'schema':'cw-sounding-s3-v1','region':'pr','domain':'sul-parana-3km','cycle':cycle,
-                'repo':os.environ['GITHUB_REPOSITORY'],'ref':os.environ['GITHUB_REF'],
-                'run':os.environ['GITHUB_RUN_ID'],'attempt':os.environ['GITHUB_RUN_ATTEMPT'],
-                'commit':os.environ['GITHUB_SHA'],'workflow-ref':os.environ['GITHUB_WORKFLOW_REF'],
-                'artifact-id':os.environ['CW_ARTIFACT_ID'],'sha256':h.hexdigest(),
-                'cms-sha256':hashlib.sha256(cms).hexdigest(),'zip-source':'s3-local-packaging-1cms-v1'}
-          p=out.with_suffix('.meta.json');p.write_text(json.dumps(meta,separators=(',',':')));p.chmod(0o600)
-          out.with_suffix('.sha.b64').write_text(base64.b64encode(h.digest()).decode())
-          print('S3 local ZIP SHA256',h.hexdigest(),'bytes',out.stat().st_size)
-          PYCODE
-          # Fail closed if runner AWS CLI does not support conditional writes/checksum.
-          aws s3api put-object --generate-cli-skeleton input | python3 -c 'import json,sys; d=json.load(sys.stdin); assert all(k in d for k in ("IfNoneMatch","ChecksumSHA256","ExpectedBucketOwner","ServerSideEncryption"))'
-      - name: Assumir role temporária AWS via OIDC
-        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708
-        with:
-          role-to-assume: ${{ secrets.CW_AWS_SOUNDING_ROLE_ARN }}
-          aws-region: us-east-2
-          role-duration-seconds: 900
-          role-session-name: cw-${{ github.run_id }}-${{ github.run_attempt }}
-          allowed-account-ids: ${{ steps.validate.outputs.account }}
-          unset-current-credentials: true
-          mask-aws-account-id: true
-      - name: S3 PutObject exclusivo HTTPS/SSE-S3/SHA256 (não sobrescreve)
-        id: validated_put
-        shell: bash
-        env:
-          CW_EXPECTED_OWNER: ${{ steps.validate.outputs.account }}
-        run: |
-          set -euo pipefail
-          p="$RUNNER_TEMP/cw-aws-upload.zip"
-          # A role só permite PutObject; não tentar ler/listar nem enfraquecer a condição.
-          # 412 (já existente) ou qualquer erro = falha fechada; lote anterior permanece.
-          aws --region us-east-2 --endpoint-url https://s3.us-east-2.amazonaws.com --cli-connect-timeout 10 --cli-read-timeout 30 s3api put-object \
-            --bucket "$CW_S3_BUCKET" --key "incoming/pr/$CW_CYCLE.zip" \
-            --body "$p" --content-type application/zip --server-side-encryption AES256 \
-            --if-none-match '*' --checksum-algorithm SHA256 --checksum-sha256 "$(cat "$RUNNER_TEMP/cw-aws-upload.sha.b64")" \
-            --metadata "file://$RUNNER_TEMP/cw-aws-upload.meta.json" --expected-bucket-owner "$CW_EXPECTED_OWNER" \
-            --query '{checksum:ChecksumSHA256,encrypted:ServerSideEncryption}' --output json > "$RUNNER_TEMP/cw-put-receipt.json"
-          python3 - <<'PY_ACCEPT'
-          import json, os, pathlib, re, base64, hashlib
-          root=pathlib.Path(os.environ['RUNNER_TEMP'])
-          result=json.loads((root/'cw-put-receipt.json').read_text())
-          expected=(root/'cw-aws-upload.sha.b64').read_text().strip()
-          meta=json.loads((root/'cw-aws-upload.meta.json').read_text())
-          cycle=os.environ['CW_CYCLE']
-          assert re.fullmatch(r'[0-9]{8}00',cycle) and meta['cycle']==cycle
-          assert meta['region']=='pr' and meta['repo']==os.environ['GITHUB_REPOSITORY']
-          assert expected==base64.b64encode(hashlib.sha256((root/'cw-aws-upload.zip').read_bytes()).digest()).decode()
-          assert result.get('checksum')==expected and result.get('encrypted')=='AES256'
-          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
-              out.write('accepted=true\ncycle='+cycle+'\n')
-          print('Verified S3 response checksum and SSE-S3; eligible for optional wake.')
-          PY_ACCEPT
-
-  wake_sondagens_worker:
-    name: Acordar servidor privado PR após CMS confirmado (sem WRF)
-    needs: deliver_sondagens_aws
-    if: ${{ needs.deliver_sondagens_aws.result == 'success' && needs.deliver_sondagens_aws.outputs.accepted == 'true' && vars.CW_AWS_SOUNDING_WAKE_ENABLED == 'true' && vars.CW_AWS_SOUNDING_ENABLED == 'true' && github.repository == 'battezzo/climawise-wrf-pilot' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 6
-    continue-on-error: true
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      CW_CYCLE: ${{ needs.deliver_sondagens_aws.outputs.cycle }}
-      CW_S3_ROLE_ARN: ${{ secrets.CW_AWS_SOUNDING_ROLE_ARN }}
-      CW_START_ROLE_ARN: ${{ secrets.CW_AWS_WORKER_START_ROLE_ARN }}
-      CW_INSTANCE_ID: ${{ secrets.CW_AWS_WORKER_INSTANCE_ID }}
-      AWS_PAGER: ''
-      AWS_MAX_ATTEMPTS: '1'
-    steps:
-      - name: Conferir origem, rodada atual e papel de partida somente
-        id: check
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_REPOSITORY" == 'battezzo/climawise-wrf-pilot' && "$GITHUB_REF" == 'refs/heads/main' ]]
-          [[ "$GITHUB_WORKFLOW_REF" == 'battezzo/climawise-wrf-pilot/.github/workflows/wrf-pilot.yml@refs/heads/main' ]]
-          [[ "$CW_CYCLE" == "$(date -u +%Y%m%d)00" ]]
-          [[ "$CW_INSTANCE_ID" =~ ^i-[a-f0-9]{17}$ ]]
-          [[ "$CW_S3_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/ClimaWiseSondagensGitHubPR$ ]]
-          account="${BASH_REMATCH[1]}"
-          [[ "$CW_START_ROLE_ARN" == "arn:aws:iam::$account:role/ClimaWiseSondagensStartPR" ]]
-          printf '::add-mask::%s\n' "$account"
-          echo "account=$account" >> "$GITHUB_OUTPUT"
-      - name: Assumir somente papel de partida EC2 por OIDC
-        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708
-        with:
-          role-to-assume: ${{ secrets.CW_AWS_WORKER_START_ROLE_ARN }}
-          aws-region: us-east-2
-          role-duration-seconds: 900
-          role-session-name: cw-wake-${{ github.run_id }}-${{ github.run_attempt }}
-          allowed-account-ids: ${{ steps.check.outputs.account }}
-          unset-current-credentials: true
-          mask-aws-account-id: true
-      - name: Solicitar partida única e confirmar janela de corrida
-        shell: bash
-        run: |
-          set -euo pipefail
-          # No DescribeInstances, Stop/Terminate, S3 read or IAM actions.
-          python3 - <<'PY_WAKE'
-          import json, os, re, subprocess, sys, time
-          instance=os.environ['CW_INSTANCE_ID']
-          assert re.fullmatch(r'i-[a-f0-9]{17}',instance)
-          cmd=['aws','--region','us-east-2','--endpoint-url','https://ec2.us-east-2.amazonaws.com','--cli-connect-timeout','10','--cli-read-timeout','15','ec2','start-instances','--instance-ids',instance,'--output','json']
-          deadline=time.monotonic()+185
-          running_since=None
-          while time.monotonic()<deadline:
-              left=deadline-time.monotonic()
-              try:
-                  p=subprocess.run(cmd,capture_output=True,text=True,timeout=max(1,min(20,left)))
-              except subprocess.TimeoutExpired:
-                  print('Wake API timed out; bounded retry.')
-                  time.sleep(min(15,max(0,deadline-time.monotonic())))
-                  continue
-              if p.returncode:
-                  # Never print raw CLI error text/account/instance ID. Retry only lifecycle/temporary failures.
-                  errors=('IncorrectInstanceState','RequestLimitExceeded','ServiceUnavailable','InternalError','RequestTimeout','Throttling')
-                  if not any(re.search(r'\b'+re.escape(e)+r'\b',p.stderr) for e in errors):
-                      raise SystemExit('Wake refused; do not extend permissions or retry unknown error.')
-                  running_since=None
-                  print('Wake not ready; retryable state, no pickup claimed.')
-                  time.sleep(min(15,max(0,deadline-time.monotonic())))
-                  continue
-              d=json.loads(p.stdout)
-              records=d.get('StartingInstances',[])
-              if len(records)!=1 or records[0].get('InstanceId')!=instance:
-                  raise SystemExit('Unexpected EC2 response; stop.')
-              x=records[0]
-              cur=x.get('CurrentState',{}).get('Name')
-              prev=x.get('PreviousState',{}).get('Name')
-              if cur in ('pending','running') and prev=='stopped':
-                  print('WAKE_REQUESTED_FRESH_BOOT_NOT_PICKUP_VERIFIED')
-                  sys.exit(0)
-              if cur in ('pending','running'):
-                  # Already on: overlap with worker's final poll/stop and repeat to catch stopping race.
-                  # If worker is still alive after 120s, an accepted start request does not prove pickup.
-                  if running_since is None:
-                      running_since=time.monotonic()
-                  elif time.monotonic()-running_since>=120:
-                      print('::warning::WAKE_ALREADY_ACTIVE_NOT_PICKUP_VERIFIED; use authenticated receipt or narrow follow-up.')
-                      sys.exit(0)
-                  time.sleep(min(30,max(0,deadline-time.monotonic())))
-                  continue
-              if cur in ('stopping','stopped'):
-                  running_since=None
-                  time.sleep(min(15,max(0,deadline-time.monotonic())))
-                  continue
-              raise SystemExit('Unexpected/terminal EC2 instance state; no retry.')
-          raise SystemExit('Wake deadline reached; encrypted source preserved; pickup pending.')
-          PY_WAKE
